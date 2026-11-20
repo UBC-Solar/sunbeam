@@ -3,6 +3,8 @@ from datetime import datetime
 
 import pytest
 
+from server.errors import Conflict
+
 pytest.importorskip("docker")
 
 from docker.errors import BuildError, DockerException, ImageNotFound, NotFound
@@ -24,6 +26,9 @@ class FakeContainer:
 
     def kill(self):
         self.killed = True
+
+    def remove(self):
+        self.removed = True
 
     def logs(self, **kwargs):
         if kwargs.get("stream"):
@@ -215,14 +220,22 @@ class TestLaunchWorker:
         assert db.query(WorkerRun).count() == 0
         assert db.get(Connection, seeded_event.connection_id).last_test_ok is False
 
-    def test_replay_always_reprocesses(self, service, fake_docker, db, seeded_event):
+    def test_a_past_event_is_resumed_unless_asked_to_reprocess(self, service, fake_docker, db, seeded_event):
         db.get(Event, seeded_event.event_id).ends_at = datetime(2026, 7, 1, 13, 0, 0)
         db.commit()
 
         worker = service.launch_worker(db, event_id=seeded_event.event_id, reprocess=False)
 
-        assert worker.reprocess is True
-        assert fake_docker.containers.run_calls[0]["environment"]["SUNBEAM_REPROCESS"] == "true"
+        assert worker.reprocess is False
+        assert fake_docker.containers.run_calls[0]["environment"]["SUNBEAM_REPROCESS"] == "false"
+
+    def test_the_database_refuses_a_second_active_run(self, service, db, seeded_event, monkeypatch):
+        """ Two launches racing past the check: the unique index stops the second. """
+        service.launch_worker(db, event_id=seeded_event.event_id)
+        monkeypatch.setattr("server.services.worker_service.check_no_active_run", lambda db, event: None)
+
+        with pytest.raises(Conflict, match="already has an active worker"):
+            service.launch_worker(db, event_id=seeded_event.event_id)
 
     def test_launch_docker_failure_marks_worker_failed(
         self, service, fake_docker, db, seeded_event

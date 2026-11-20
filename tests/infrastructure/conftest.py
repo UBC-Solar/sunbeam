@@ -1,7 +1,7 @@
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import pytest
@@ -9,7 +9,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from db.sunbeamdb.models import Base, Connection, ConnectionKind, Event, EventStatus, Signal, Vehicle
+from db.sunbeamdb.models import Base, Connection, ConnectionKind, Event, Signal, Vehicle
 from db.telemetrydb.connection_check import CheckResult, CheckStep
 from orchestration.control import WorkerControl
 
@@ -79,13 +79,21 @@ def make_worker_service(docker_client, session_factory=None, *, checker=None, ls
 
 class FakeClock:
     """
-    Deterministic monotonic clock: sleep() advances time instantly instead of
+    Deterministic clock, both monotonic and wall: sleep() advances time instantly instead of
     blocking, so scheduler tests run in microseconds of wall time.
     """
 
-    def __init__(self, start_ns: int = 0):
+    def __init__(self, start_ns: int = 0, wall_start: datetime = datetime(2026, 7, 1, 12, 0, 0, tzinfo=timezone.utc)):
         self._now_ns = start_ns
+        self._wall_start = wall_start
         self._lock = threading.Lock()
+
+    def now(self) -> datetime:
+        with self._lock:
+            return self._wall_start + timedelta(microseconds=self._now_ns // 1000)
+
+    def monotonic(self) -> float:
+        return self.monotonic_ns() / 1_000_000_000
 
     def monotonic_ns(self) -> int:
         with self._lock:
@@ -131,8 +139,16 @@ class RecordingWriter:
 
     def __init__(self, on_write=None):
         self.frames = []
+        self.checkpoints = []
+        self.logs = []
         self.closed = False
         self._on_write = on_write
+
+    def write_checkpoint(self, checkpoint):
+        self.checkpoints.append(checkpoint)
+
+    def write_log(self, entry):
+        self.logs.append(entry)
 
     def write_frame(self, frame):
         self.frames.append(frame)
@@ -258,7 +274,6 @@ def seed_basic_event(engine) -> SeededEvent:
             ends_at=None,
             pipeline_edition="v3_0",
             stages=["MotorPower"],
-            status=EventStatus.UNPROCESSED,
             description="test event",
         )
         session.add(event)

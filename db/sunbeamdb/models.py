@@ -7,6 +7,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     JSON,
     PrimaryKeyConstraint,
@@ -16,6 +17,7 @@ from sqlalchemy import (
     UniqueConstraint,
     Enum,
     Uuid,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 import uuid
@@ -42,8 +44,17 @@ class Vehicle(Base):
 
 
 class EventStatus(enum.Enum):
+    """
+    How far an event has been processed. Not stored: it follows from the event's worker runs and its checkpoint
+    (see server/services/event_service.py), so it can't disagree with them.
+    """
+    # No worker has written anything
     UNPROCESSED = "unprocessed"
+    # A worker is running it
     ONGOING = "ongoing"
+    # Processed part of the way (see the checkpoint's watermark), with no worker running: the next run resumes it
+    PARTIAL = "partial"
+    # Processed through to its end
     PROCESSED = "processed"
 
 class Event(Base):
@@ -59,13 +70,12 @@ class Event(Base):
     # Names of the edition's stages to run, as registered in stage_registry.toml
     stages: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
 
-    status: Mapped[EventStatus] = mapped_column(Enum(EventStatus), nullable=False)
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     vehicle: Mapped["Vehicle"] = relationship(back_populates="events")
     signals: Mapped[list["Signal"]] = relationship(back_populates="event")
 
     def is_past(self) -> bool:
-        """ True if the event has ended, so a worker replays it rather than running it live. """
+        """ True if the event has ended, so a worker has nothing to follow live once it has caught up. """
         return is_past(self.ends_at)
 
 
@@ -105,6 +115,73 @@ class Sample(Base):
             name="pk_sample",
         ),
     )
+
+class EventCheckpoint(Base):
+    """
+    How far an event has been processed, and what a worker needs to carry on from there. One row per event, written
+    by the worker in the same transaction as the samples it covers, so the two can't disagree.
+    """
+    __tablename__ = "event_checkpoint"
+
+    event_id: Mapped[int] = mapped_column(ForeignKey("event.id", ondelete="CASCADE"), primary_key=True)
+
+    # Every tick up to and including this is written. Null until the first checkpoint (and again after a reprocess
+    # starts over).
+    watermark: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # The watermark has reached the event's end
+    complete: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+
+    # Signal values and each stage's memory at the watermark. Its shape belongs to the worker's code (see
+    # pipeline/checkpoint.py), which may be newer than the server's: the server never looks inside.
+    state: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+
+    # The worker writing the event, and when it last said so. A worker may only take over once the owner has
+    # been silent for a while, and every write checks the worker is still the owner: so one writer at a time,
+    # however the workers were started.
+    owner: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+
+    owner_seen_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # The run that last wrote the event; null for a serverless worker
+    worker_run_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid(as_uuid=True), nullable=True)
+
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now(),
+    )
+
+
+class RunLog(Base):
+    """
+    The worker's log: everything it logged at INFO and above (startup included) except its periodic timing lines,
+    with each stage's entries tagged by stage and event time. Written by the worker with its samples, so it outlives
+    the container and exists for serverless runs too; it's what the dashboard shows as the worker's log.
+    """
+    __tablename__ = "run_log"
+
+    id: Mapped[int] = mapped_column(BigIntegerPK, primary_key=True, autoincrement=True)
+
+    event_id: Mapped[int] = mapped_column(ForeignKey("event.id", ondelete="CASCADE"), nullable=False)
+
+    # Null for a serverless worker
+    worker_run_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid(as_uuid=True), nullable=True)
+
+    logged_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    # The event time being processed, for an entry from a stage
+    data_ts: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    level: Mapped[str] = mapped_column(String(16), nullable=False)
+
+    # The stage, or the part of the worker, that logged it
+    source: Mapped[str] = mapped_column(String(255), nullable=False)
+
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+
+    __table_args__ = (
+        Index("run_log_worker_run_idx", "worker_run_id", "id"),
+        Index("run_log_event_idx", "event_id", "id"),
+    )
+
 
 class ConnectionKind(enum.Enum):
     # Telemetry a worker reads. (Postgres is not a Connection: the server and its
@@ -173,6 +250,11 @@ TERMINAL_WORKER_STATUSES = {
 }
 
 
+_ACTIVE_RUN = "status NOT IN ({})".format(", ".join(f"'{status.name}'" for status in sorted(
+    TERMINAL_WORKER_STATUSES, key=lambda status: status.name,
+)))
+
+
 class WorkerKind(enum.Enum):
     # Launched by the server as a Docker container it supervises.
     CONTAINER = "container"
@@ -239,4 +321,14 @@ class WorkerRun(Base):
     last_heartbeat_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     stopped_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     failure_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # The end of the container's logs, saved when the watchdog removes an old container
+    log_tail: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     event: Mapped["Event"] = relationship()
+
+    # At most one active run per event, enforced by the database rather than by checking first
+    __table_args__ = (
+        Index(
+            "uq_worker_run_active_event", "event_id", unique=True,
+            postgresql_where=text(_ACTIVE_RUN), sqlite_where=text(_ACTIVE_RUN),
+        ),
+    )

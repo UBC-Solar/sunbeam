@@ -7,6 +7,7 @@ from tests.infrastructure.conftest import wait_until
 
 class FakeOrchestratorClient:
     def __init__(self):
+        self.worker_run_id = "run-1"
         self.heartbeats = []
         self.metrics = []
         self.completions = []

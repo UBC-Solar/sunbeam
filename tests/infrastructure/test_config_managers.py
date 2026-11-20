@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from config import SignalManager
 from config.events import load_event
-from db.sunbeamdb.models import Event, EventStatus, Signal, Vehicle
+from db.sunbeamdb.models import Event, Signal, Vehicle
 
 
 def count(engine, model) -> int:
@@ -38,7 +38,7 @@ class TestSignalManager:
             session.flush()
             session.add(Event(
                 name="FSGP_2024_Day_1", vehicle_id=vehicle.id, pipeline_edition="v3_0",
-                stages=["MotorPower"], status=EventStatus.UNPROCESSED, starts_at=datetime(2024, 7, 16, 15, tzinfo=UTC),
+                stages=["MotorPower"], starts_at=datetime(2024, 7, 16, 15, tzinfo=UTC),
             ))
             session.commit()
         return engine

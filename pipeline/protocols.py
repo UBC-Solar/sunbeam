@@ -1,21 +1,27 @@
-from dataclasses import dataclass, field
 from collections.abc import Iterable
+from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Protocol
-import datetime as dt
+
 
 class RunnablePipeline(Protocol):
     frequency: float  # Hz
     name: str
 
-    def run(self, state: Any, timestamp: dt.datetime) -> Iterable[Any]: ...
+    def run(self, state: Any, timestamp: datetime) -> Iterable[Any]: ...
 
 
 @dataclass(order=True)
 class ScheduledRun:
-    next_run_ns: int
-    tie_breaker: int
+    # Microseconds of event time since the schedule's anchor
+    next_run_us: int
+
+    # Pipelines due at the same instant run in the order they were given
+    order: int
     pipeline: RunnablePipeline = field(compare=False)
-    period_ns: int = field(compare=False)
+
+    # Which tick of the pipeline's grid this is: tick k is k / frequency after the anchor
+    index: int = field(compare=False)
 
 
 class SchedulerObserver(Protocol):
@@ -25,15 +31,41 @@ class SchedulerObserver(Protocol):
     def on_writer_done(self, elapsed_ns: int) -> None: ...
 
 
+@dataclass(frozen=True)
+class Checkpoint:
+    """
+    Where a run has got to: every tick up to and including ``watermark`` is done, and ``state`` is everything a
+    worker needs to carry on from the next one (see pipeline/checkpoint.py). ``complete`` once the event's end is
+    reached.
+    """
+    watermark: datetime
+    state: dict
+    complete: bool = False
+
+
+@dataclass(frozen=True)
+class LogEntry:
+    """ Something worth keeping with the run: a warning or error, or anything a stage logged. """
+    logged_at: datetime
+    level: str
+    source: str
+    message: str
+    data_ts: datetime | None = None
+
+
 class FrameWriter(Protocol):
-    """Sink for output frames produced by pipelines."""
+    """ Where a run's output goes. """
 
     def write_frame(self, frame: Any) -> None: ...
+    def write_checkpoint(self, checkpoint: Checkpoint) -> None: ...
+    def write_log(self, entry: LogEntry) -> None: ...
     def close(self) -> None: ...
 
 
-class BatchFrameWriter(Protocol):
-    """Persists many frames in one operation."""
+class BatchWriter(Protocol):
+    """ Persists a batch in one transaction: all of it, or none. """
 
-    def write_frames(self, frames: list[Any]) -> None: ...
+    def write_batch(self, frames: list[Any], checkpoint: Checkpoint | None = None, logs: list[LogEntry] | None = None) -> None: ...
+    def is_retryable(self, exc: BaseException) -> bool: ...
+    def keep_alive(self) -> None: ...
     def close(self) -> None: ...

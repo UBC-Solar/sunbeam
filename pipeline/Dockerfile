@@ -22,5 +22,6 @@ COPY . .
 
 RUN uv sync --locked --extra executor --extra "${PIPELINE_EDITION}"
 
-# Run inside uv-managed environment. --no-sync: the image is already synced, so starting needs no network.
-CMD ["uv", "run", "--no-sync", "sunbeam.py"]
+# The environment's Python directly, not `uv run`: the worker must be the container's main process to receive
+# `docker stop`'s SIGTERM, which it answers by checkpointing and flushing its writes before it exits.
+CMD ["/app/.venv/bin/python", "sunbeam.py"]

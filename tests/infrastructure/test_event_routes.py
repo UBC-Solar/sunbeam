@@ -48,7 +48,7 @@ class TestCreate:
             "FSGP_2024_Day_2", "unprocessed", False, 0,
         )
         assert event["stages"] == ["MotorPower", "Efficiency"]
-        assert event["is_replay"] is True
+        assert event["has_ended"] is True and event["processed_through"] is None
         assert count(session_factory, Signal, event_id=event["id"]) > 0
 
     def test_the_worker_can_load_it(self, api_client, engine, new_event):
@@ -59,10 +59,10 @@ class TestCreate:
         assert event.stages == ["MotorPower", "Efficiency"]
         assert event.starts_at == datetime.fromisoformat("2024-07-17T15:00:00Z")
 
-    def test_without_an_end_it_runs_live(self, api_client, new_event):
+    def test_without_an_end_it_hasnt_ended(self, api_client, new_event):
         del new_event["ends_at"]
 
-        assert api_client.post("/events", json=new_event).json()["is_replay"] is False
+        assert api_client.post("/events", json=new_event).json()["has_ended"] is False
 
     def test_a_taken_name_is_409(self, api_client, seeded_event, new_event):
         new_event["name"] = seeded_event.event_name

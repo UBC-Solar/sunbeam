@@ -13,6 +13,7 @@ RUN uv sync --locked --no-install-project --extra server
 
 COPY . .
 RUN uv sync --locked --extra server
+RUN chmod +x server/health.sh
 
 # --no-sync: the image is already synced, so starting needs no network
 CMD ["uv", "run", "--no-sync", "uvicorn", "server.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "5"]

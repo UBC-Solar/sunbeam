@@ -6,7 +6,7 @@ from stage.stage import Stage
 
 
 # Every edition registers these, but the pipeline generator adds them itself; an event only chooses the rest
-INGRESS_STAGES = ("Ingress", "Offline_Ingress")
+INGRESS_STAGES = ("Ingress",)
 
 
 def _load_registry() -> dict:

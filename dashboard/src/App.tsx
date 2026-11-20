@@ -52,7 +52,13 @@ function App() {
   useEffect(() => {
     refresh();
     const interval = setInterval(refresh, 3000);
-    return () => clearInterval(interval);
+    // A background tab's timers are slowed right down, so refresh as soon as it's looked at again
+    const onVisible = () => document.visibilityState === "visible" && refresh();
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, []);
 
   const selectedWorker = useMemo(

@@ -3,6 +3,7 @@ import {ACTIVE_STATUSES, Event, WorkerRun, shortRef} from "../api";
 import {formatDuration, formatRelative} from "../time";
 import {ConfirmButton} from "./ConfirmButton";
 import {StatusBadge} from "./StatusBadge";
+import {HealthDot} from "./HealthBadge";
 
 type WorkersTableProps = {
   workers: WorkerRun[];
@@ -78,7 +79,10 @@ export function WorkersTable({workers, events, onSelect, onStop}: WorkersTablePr
           {rows.map((worker) => (
             <tr key={worker.id} className="clickable" onClick={() => onSelect(worker)}>
               <td>
-                <StatusBadge status={worker.status} />
+                <span className="status-cell">
+                  <StatusBadge status={worker.status} />
+                  <HealthDot health={worker.health} />
+                </span>
               </td>
               <td>{eventNameById.get(String(worker.event_id)) ?? worker.event_id}</td>
               <td className="text-secondary wrap">

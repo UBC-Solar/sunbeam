@@ -74,7 +74,7 @@ export function EventsPanel({events, vehicles, canLaunch, onLaunch, onChanged}: 
             {events.map((event) => (
               <tr key={event.id} className="clickable" onClick={() => setEditing(event)}>
                 <td>{event.name}</td>
-                <td className="text-secondary">{event.is_replay ? "Replay" : "Realtime"}</td>
+                <td className="text-secondary">{event.has_ended ? "Ended" : "Live"}</td>
                 <td>
                   <EventStatus event={event} />
                 </td>
@@ -295,7 +295,8 @@ function EventDialog({event, vehicles, onClose, onChanged}: EventDialogProps) {
             </label>
           </div>
           <p className="field-hint" style={{marginTop: "-0.6rem", marginBottom: "1rem"}}>
-            Leave the end empty for an ongoing event, which workers run live. One that has ended is replayed.
+            Leave the end empty for an ongoing event, which a worker follows live until stopped. Either way a worker first
+            catches up on whatever has already happened.
           </p>
 
           <div className="field-row">

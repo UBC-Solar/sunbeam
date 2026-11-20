@@ -45,6 +45,18 @@ export type WorkerRun = {
   last_heartbeat_at: string | null;
   stopped_at: string | null;
   failure_reason: string | null;
+  // What an active run's stages report as wrong right now; null for a run that has ended or hasn't reported yet
+  health: HealthIssue[] | null;
+};
+
+// Something a stage reports as wrong right now, e.g. a telemetry signal without data
+export type HealthIssue = {
+  stage: string;
+  subject: string;
+  // Short, so issues with the same problem group: "No data"
+  problem: string;
+  // Data time
+  since: string | null;
 };
 
 export type Event = {
@@ -59,10 +71,13 @@ export type Event = {
   stages: string[];
   // Those the server's copy of the code lacks: the event can only be launched from a git ref that has them
   unregistered_stages: string[];
-  // A past event: its worker replays it, always wiping earlier samples first
-  is_replay: boolean;
-  // "ongoing" from a worker opening the event until its writes finish, then "processed"
-  status: "unprocessed" | "ongoing" | "processed";
+  // The event's end has passed: a worker works through it as fast as it can, rather than following it live
+  has_ended: boolean;
+  // "ongoing" while a worker runs it; otherwise "processed" (to its end), "partial" (a run stopped part of the way;
+  // the next one resumes from processed_through), or "unprocessed"
+  status: "unprocessed" | "ongoing" | "partial" | "processed";
+  // How far the event has been processed
+  processed_through: string | null;
   // A worker run for the event hasn't finished
   running: boolean;
   // Samples stored for the event; the server refreshes it at most every 5 s
@@ -157,16 +172,33 @@ export type PipelineMetric = {
   stages: StageMetric[];
 };
 
-export type ReplayProgress = {
+// How far a worker is through its event. With no end there's no fraction or total.
+export type RunProgress = {
   start: string;
-  end: string;
+  end: string | null;
   current: string;
-  fraction: number;
+  // Caught up with the wall clock, rather than working through older telemetry
+  live: boolean;
+  behind_s: number;
+  fraction: number | null;
   processed_s: number;
-  total_s: number;
+  total_s: number | null;
   elapsed_s: number;
+  // How old the newest processed data is, by the worker's clock
+  lag_s: number;
   speed: number | null;
   eta_s: number | null;
+};
+
+// Something the worker kept with the run: a warning or error, or anything a stage logged
+export type RunLogEntry = {
+  id: number;
+  logged_at: string;
+  // The event time being processed, for an entry from a stage
+  data_ts: string | null;
+  level: string;
+  source: string;
+  message: string;
 };
 
 export type WriterQueueStats = {
@@ -187,9 +219,20 @@ export type WorkerMetrics = {
   pipelines: PipelineMetric[];
   // Null until the writer has flushed once
   writer_queue: WriterQueueStats | null;
-  replay: ReplayProgress | null;
+  progress: RunProgress | null;
+  health: HealthIssue[];
   reported_at: string;
 };
+
+// The newest `limit` entries, or with `after` (an entry's id) the first `limit` after it
+export async function getRunLog(
+  workerId: string,
+  {limit = 500, after}: {limit?: number; after?: number} = {},
+): Promise<RunLogEntry[]> {
+  const params = new URLSearchParams({limit: String(limit)});
+  if (after !== undefined) params.set("after", String(after));
+  return asJson(await fetch(`${API_BASE_URL}/workers/${workerId}/run-log?${params}`));
+}
 
 export type WorkerLogs = {
   lines: string[];

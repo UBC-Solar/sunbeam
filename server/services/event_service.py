@@ -8,7 +8,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from config.signals import add_signals
-from db.sunbeamdb.models import Event, EventStatus, Sample, Signal, Vehicle, WorkerRun
+from db.sunbeamdb.models import Event, EventCheckpoint, EventStatus, RunLog, Sample, Signal, Vehicle, WorkerRun
 from db.timeutil import as_utc
 from server.errors import Conflict
 from server.services.worker_service import check_no_active_run
@@ -37,7 +37,7 @@ def create_event(
     ends_at: datetime | None = None,
     description: str | None = None,
 ) -> Event:
-    event = Event(status=EventStatus.UNPROCESSED)
+    event = Event()
     _apply(db, event, {
         "name": name, "vehicle_id": vehicle_id, "description": description, "starts_at": starts_at,
         "ends_at": ends_at, "pipeline_edition": pipeline_edition, "stages": stages,
@@ -53,8 +53,8 @@ def create_event(
 
 def update_event(db: Session, event_id: int, changes: dict) -> Event:
     """
-    Changes take effect on the event's next run. A replay rewrites everything; a realtime run appends to what's
-    there, so launch it with reprocess to start clean after changing its stages.
+    Changes take effect on the event's next run. A run resumes from the event's checkpoint, which only fits the
+    stages that made it: after changing the stages (or the start), launch with reprocess to start the event over.
     """
     event = get_event(db, event_id)
     check_no_active_run(db, event)
@@ -78,10 +78,31 @@ def delete_event(db: Session, event_id: int) -> None:
     check_no_active_run(db, event)
 
     db.execute(delete(Sample).where(Sample.event_id == event.id))
+    db.execute(delete(RunLog).where(RunLog.event_id == event.id))
+    db.execute(delete(EventCheckpoint).where(EventCheckpoint.event_id == event.id))
     db.execute(delete(Signal).where(Signal.event_id == event.id))
     db.execute(delete(WorkerRun).where(WorkerRun.event_id == event.id))
     db.delete(event)
     db.commit()
+
+
+def progress_of(db: Session, event: Event, running: bool) -> tuple[EventStatus, datetime | None, datetime | None]:
+    """
+    The event's status, how far it has been processed, and when a worker last wrote its checkpoint. Worked out
+    from its worker runs and its checkpoint (which a worker writes with its samples) rather than stored, so it's
+    right however the last run ended.
+    """
+    checkpoint = db.get(EventCheckpoint, event.id)
+    watermark = checkpoint.watermark if checkpoint is not None else None
+    written_at = checkpoint.updated_at if checkpoint is not None else None
+
+    if running:
+        return EventStatus.ONGOING, watermark, written_at
+    if checkpoint is None or watermark is None:
+        return EventStatus.UNPROCESSED, None, written_at
+    if checkpoint.complete:
+        return EventStatus.PROCESSED, watermark, written_at
+    return EventStatus.PARTIAL, watermark, written_at
 
 
 def _apply(db: Session, event: Event, fields: dict) -> None:
@@ -95,7 +116,7 @@ def _apply_and_check(db: Session, event: Event, fields: dict) -> None:
     for field, value in fields.items():
         if field in ("starts_at", "ends_at") and value is not None:
             value = as_utc(value)
-        if field in ("name", "description") and value is not None:
+        elif field in ("name", "description") and value is not None:
             value = value.strip() or None
         setattr(event, field, value)
 

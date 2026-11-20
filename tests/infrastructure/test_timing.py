@@ -42,7 +42,7 @@ class TestReportOrder:
         assert [(p["name"], p["ticks"]) for p in payload["pipelines"]] == [("10 Hz", 1), ("1 Hz", 0)]
 
     def test_a_pipeline_that_never_ran_isnt_listed(self):
-        ingress = pipeline("Ingress", 0.0, ["Offline_Ingress"])
+        ingress = pipeline("Startup", 0.0, ["Constants"])
         fast = pipeline("10 Hz", 10.0, ["A"])
         stats = TimingStats({fast.name: fast, ingress.name: ingress})
 

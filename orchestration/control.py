@@ -19,6 +19,9 @@ class WorkerControl(ABC):
     # Whether a server is supervising this worker (and receiving its reports)
     is_orchestrated: bool = False
 
+    # The server's ID for this run; None without a server
+    worker_run_id: str | None = None
+
     @abstractmethod
     def start(self) -> None: ...
 
@@ -30,8 +33,6 @@ class WorkerControl(ABC):
 
     @abstractmethod
     def request_stop(self) -> None: ...
-
-    @abstractmethod
 
     @abstractmethod
     def set_message(self, message: Optional[str]) -> None: ...
@@ -94,6 +95,7 @@ class OrchestratedWorkerControl(WorkerControl):
             that's gone for good should.
         """
         self._client = client
+        self.worker_run_id = client.worker_run_id
         self._heartbeat_interval_s = heartbeat_interval_s
         self._permission_interval_s = permission_interval_s
         self._poll_interval_s = poll_interval_s

@@ -24,4 +24,5 @@ WORKDIR /app
 # Sync is exact, so this also removes anything the base had that this commit's lock doesn't
 RUN uv sync --locked --extra executor --extra "${PIPELINE_EDITION}"
 
-CMD ["uv", "run", "--no-sync", "sunbeam.py"]
+# The worker itself must be the main process, to receive `docker stop` (see pipeline/Dockerfile)
+CMD ["/app/.venv/bin/python", "sunbeam.py"]

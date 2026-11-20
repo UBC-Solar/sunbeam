@@ -45,19 +45,24 @@ starts three services (`docker-compose.yaml`):
 
 On the dashboard:
 
-1. **Add event…** creates an event: its dates (UTC; no end means it's ongoing), vehicle, pipeline edition, and the
+1. **Add event…** creates an event: its dates (UTC; no end means it runs until stopped), vehicle, pipeline edition, and the
    edition's stages to run (pick from the server's, or add any by name for a git ref). Click an event's row to edit or delete it (not while a worker is running it). The
-   Status column shows whether it has run, and how many samples it has. The **Vehicles** tab beside it adds and
+   Status column shows how far it has been processed (not run, running, partly, or to its end), and how many samples it has. The **Vehicles** tab beside it adds and
    edits the cars events belong to; a fresh database starts with Brightside.
 2. **Launch worker…** picks the InfluxDB connection (see [Connections](#connections)), where the code comes from
-   (the server's copy, or a [git ref](#building-workers-from-git)), and whether to reprocess (always on for replays).
+   (the server's copy, or a [git ref](#building-workers-from-git)), and whether to **reprocess**: start from the
+   event's beginning, replacing its samples, instead of resuming from where its last run stopped.
 3. The server tests the connection over the event's window first, and refuses the launch if it can't reach InfluxDB,
    find the bucket, or see any data. It also refuses while the event already has a worker. Then it starts the
    container on the `sunbeam-net` network with everything it needs in its environment: the run ID, the event, the
    InfluxDB connection, and the database and server URLs.
-4. The worker drawer shows status, timing, a replay's progress, and logs, and can stop the worker.
+4. The worker drawer shows status, health (what its stages report as wrong right now, such as signals without
+   data), timing, progress (catching up or live), and its log, with the container's raw output a toggle away, and
+   can stop the worker.
 5. The server's watchdog checks runs against their containers every few seconds, so a crashed or silent worker is
-   marked `lost` or `failed` even if it never reports back.
+   marked `lost` or `failed` even if it never reports back (and a silent one's container is killed). Nothing
+   relaunches it: find out why, then launch the event again, and it resumes. A week after a run ends its container
+   is removed, with the end of its logs kept on the run.
 
 ### Rebuilding
 
@@ -98,30 +103,36 @@ uv run sunbeam.py --event_name realtime
 |---|---|---|
 | `--event_name` | `$SUNBEAM_EVENT_NAME` or `realtime` | The event to run, as named in the dashboard. |
 | `--serverless` | off | Run without a server (see below). |
-| `--reprocess` | `$SUNBEAM_REPROCESS` or off | Delete the event's samples first. Replays always do; a realtime run otherwise appends. |
+| `--reprocess` | `$SUNBEAM_REPROCESS` or off | Start from the event's beginning, replacing its samples as the run goes, instead of resuming from its checkpoint. |
 | `--influx-url`, `--influx-org`, `--influx-bucket`, `--influx-token` | `$SUNBEAM_INFLUX_*` | The InfluxDB to read. Required. |
 | `--database-url` | `$SUNBEAM_DATABASE_URL` | The Postgres to write to; defaults to the compose database on `localhost:5432`. |
 | `--server-url` | `$SUNBEAM_SERVER_URL` | The server to register with; defaults to `http://localhost:8000`. |
 
 Every flag falls back to an environment variable because that's how the server configures a worker container.
 
-### Realtime vs replay worker runs
+### How a run goes
 
-The event's end decides:
+Every run is the same: from where the event's last run stopped (or its start) towards its end.
 
-- **Realtime**: no end, or one in the future. Ingress polls InfluxDB for the latest values (one `Ingress` stage and
-  thread per signal frequency), and the pipelines run in step with the wall clock until the worker is stopped.
-- **Replay**: the end has passed. The worker fetches every signal it needs over the whole event up front, trims the
-  window to where every signal has data (warning if that's much shorter), then runs the pipelines over it as fast as
-  it can, and completes at the end. A replay always deletes the event's samples first, since it rewrites them all,
-  and also writes the raw signals it fetched.
+- **Catching up.** Whatever is already in the past is processed as fast as possible, typically a thousand times
+  faster than realtime, reading InfluxDB ten minutes per query. For an event that has ended, that's the whole run.
+- **Live.** Once the worker reaches the wall clock it follows it, a second behind (so telemetry has landed in
+  InfluxDB), reading only what arrived since its last tick. It completes at the event's end; an event with no end
+  runs until stopped.
+- **Checkpoints.** Every ten seconds, and when stopped (from the dashboard, `docker stop`, or Ctrl-C), the worker
+  saves how far it got along with its samples. The next run resumes from there, redoing at most those ten seconds,
+  and writes exactly what an uninterrupted run would have. `--reprocess` starts over instead; that's needed after
+  changing the event's stages, since a checkpoint only fits the stages that made it (the worker refuses, and says).
+- **One worker per event.** A second worker for an event that's being written fails at startup, however it was
+  started. After a worker the server launched dies, the event frees up as soon as the watchdog notices (within about five
+  seconds); after one started by hand dies, 30 seconds after it was last heard from.
+- **Outages.** If InfluxDB or Postgres goes away the worker retries (for up to 5 and 10 minutes), falls behind, and
+  catches up, rather than failing or leaving a gap.
 
 | Run | Terminal shows | Reports to the server |
 |---|---|---|
-| Realtime in a terminal | A live timing table | Metrics every 1 s |
-| Realtime in a container | `timing idle=...` lines every 5 s | Metrics every 5 s |
-| Replay in a terminal | A progress bar: simulated time, speed, ETA, writer queue | Metrics and progress every 0.5 s |
-| Replay in a container | `replay 42.1% ...` and `timing ...` lines every 5 s | Metrics and progress every 0.5 s |
+| In a terminal | A live timing table, with progress | Metrics and progress every 1 s |
+| In a container | `Catching up: 42.1% ...` or `Live at ...`, and `timing ...` lines every 5 s (logged at METRICS, between DEBUG and INFO; left out for a worker the server launched, whose dashboard shows them) | Metrics and progress every 1 s |
 
 ### The three ways a CLI worker can run
 

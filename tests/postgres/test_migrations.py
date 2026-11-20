@@ -66,6 +66,40 @@ class TestMigrations:
         assert EXPECTED_TABLES <= tables
         assert hypertables == {"sample"}
 
+    def test_0002_carries_processed_events_and_active_runs_over(self, alembic_config):
+        config, url = alembic_config
+        command.upgrade(config, "0001")
+
+        from sqlalchemy import create_engine
+
+        engine = create_engine(url)
+        try:
+            with engine.begin() as conn:
+                conn.execute(text(
+                    "INSERT INTO event (name, vehicle_id, starts_at, ends_at, pipeline_edition, stages, status) VALUES "
+                    "('done', 1, '2024-07-16 15:00+00', '2024-07-17 04:00+00', 'v3_0', '[]', 'PROCESSED'), "
+                    "('stuck', 1, '2024-07-16 15:00+00', NULL, 'v3_0', '[]', 'ONGOING')"
+                ))
+                # Two "active" runs of one event, which the new unique index wouldn't accept
+                conn.execute(text(
+                    "INSERT INTO worker_run (id, event_id, pipeline_edition, status, stop_requested, created_at) "
+                    "SELECT gen_random_uuid(), id, 'v3_0', 'RUNNING', false, now() - n * interval '1 hour' "
+                    "FROM event, generate_series(0, 1) AS n WHERE name = 'stuck'"
+                ))
+
+            command.upgrade(config, "head")
+
+            with engine.connect() as conn:
+                checkpoints = conn.execute(text(
+                    "SELECT e.name, c.complete, c.watermark = e.ends_at FROM event_checkpoint c JOIN event e ON e.id = c.event_id"
+                )).all()
+                runs = conn.scalars(text("SELECT status FROM worker_run ORDER BY created_at DESC")).all()
+        finally:
+            engine.dispose()
+
+        assert checkpoints == [("done", True, True)]
+        assert runs == ["RUNNING", "LOST"]
+
     def test_downgrade_base_removes_schema(self, alembic_config):
         config, url = alembic_config
 

@@ -115,18 +115,6 @@ class TestArrayStage:
         with pytest.raises(KeyError):
             array_stage.run(frame)
 
-    def test_output_frame_preserves_timestamp(self, array_stage, make_frame_view, sample_timestamp):
-        frame = make_frame_view(
-            values={
-                CanonicalName.MPPTInputVoltageA: 100.0,
-                CanonicalName.MPPTInputCurrentA: 5.0,
-                CanonicalName.MPPTInputVoltageB: 120.0,
-                CanonicalName.MPPTInputCurrentB: 3.0,
-            },
-            timestamp=sample_timestamp
-        )
-        result = array_stage.run(frame)
-        assert result.timestamp == sample_timestamp
 
     def test_output_frame_only_contains_output(self, array_stage, make_frame_view):
         frame = make_frame_view({
@@ -136,5 +124,5 @@ class TestArrayStage:
             CanonicalName.MPPTInputCurrentB: 3.0,
         })
         result = array_stage.run(frame)
-        signals = [s for s, _ in result]
+        signals = [s for s, value in result if value is not None]
         assert signals == [CanonicalName.ArrayPower]

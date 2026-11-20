@@ -8,10 +8,11 @@ from typing import Any
 import docker
 from docker.errors import DockerException
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from config.context import Context, TelemetryDB
-from db.sunbeamdb.models import TERMINAL_WORKER_STATUSES, Event, WorkerKind, WorkerRun, WorkerStatus
+from db.sunbeamdb.models import TERMINAL_WORKER_STATUSES, Event, RunLog, WorkerKind, WorkerRun, WorkerStatus
 from db.telemetrydb.connection_check import event_window
 from db.timeutil import utcnow
 from server.errors import Conflict
@@ -32,8 +33,8 @@ def _run_in_thread(target: Callable[[], None]) -> None:
 
 def check_no_active_run(db: Session, event: Event) -> None:
     """
-    Two runs of one event would both write (and a replay wipe) the same samples, and an event can't change under a
-    running worker.
+    Two runs of one event would both write the same samples, and an event can't change under a running worker.
+    The database enforces the first too (see add_run): this is the check with the readable error.
     """
     active = db.scalar(
         select(WorkerRun).where(
@@ -45,6 +46,21 @@ def check_no_active_run(db: Session, event: Event) -> None:
         raise Conflict(
             f"Event {event.name!r} has an active worker ({active.id}, {active.status.value}); stop it first."
         )
+
+
+def add_run(db: Session, worker: WorkerRun, event: Event) -> None:
+    """ Insert the run. Two launches racing past check_no_active_run are stopped here, by worker_run's unique
+    index on active runs per event.
+
+    :raises Conflict: The event already has an active worker
+    """
+    db.add(worker)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise Conflict(f"Event {event.name!r} already has an active worker; stop it first.") from None
+    db.refresh(worker)
 
 
 class WorkerService:
@@ -169,15 +185,12 @@ class WorkerService:
             influx_connection_name=connection.name,
             source_ref=source_ref,
             source_sha=source_sha,
-            # The worker wipes a replayed event regardless; record what will actually happen
-            reprocess=reprocess or event.is_past(),
+            reprocess=reprocess,
         )
         if needs_build:
             worker.status_message = "Building worker image."
 
-        db.add(worker)
-        db.commit()
-        db.refresh(worker)
+        add_run(db, worker, event)
 
         # Captured now, so the build thread never has to re-read the connection (which may change meanwhile)
         environment = self._worker_environment(
@@ -237,6 +250,8 @@ class WorkerService:
 
     def _start_container(self, db: Session, worker: WorkerRun, environment: dict) -> WorkerRun:
         container_name = f"sunbeam-worker-{str(worker.id)[:8]}"
+        # Only external workers (registered, not launched) have no image
+        assert worker.image_tag is not None
 
         worker.status = WorkerStatus.STARTING
         worker.status_message = None
@@ -315,12 +330,10 @@ class WorkerService:
             started_at=utcnow(),
             # Reported by the worker, which was given its own connection; recorded as-is for display
             influx_connection_name=influx_connection_name,
-            reprocess=reprocess or event.is_past(),
+            reprocess=reprocess,
         )
 
-        db.add(worker)
-        db.commit()
-        db.refresh(worker)
+        add_run(db, worker, event)
 
         logger.info(
             "Registered external worker %s for event %r (%s) on host %s",
@@ -476,9 +489,30 @@ class WorkerService:
         *,
         tail: int = 500,
     ) -> list[str]:
-        container = self._get_container(db, worker_id)
+        try:
+            container = self._get_container(db, worker_id)
+        except LookupError:
+            # An old run's container has been removed; the watchdog kept the end of its logs
+            worker = db.get(WorkerRun, worker_id)
+            if worker is None or worker.log_tail is None:
+                raise
+            return worker.log_tail.splitlines()[-tail:]
         raw = container.logs(tail=tail, timestamps=True)
         return raw.decode("utf-8", errors="replace").splitlines()
+
+    def get_run_log(
+            self, db: Session, worker_id: uuid.UUID, *, limit: int = 500, after: int | None = None,
+    ) -> list[RunLog]:
+        """
+        The worker's log (see RunLog), oldest first: the newest ``limit`` entries, or with ``after`` (an entry's id)
+        the first ``limit`` entries after it, which is how a live view picks up only what's new.
+        """
+        self._get_worker(db, worker_id)
+        stmt = select(RunLog).where(RunLog.worker_run_id == worker_id)
+        if after is not None:
+            return list(db.scalars(stmt.where(RunLog.id > after).order_by(RunLog.id).limit(limit)))
+        newest = db.scalars(stmt.order_by(RunLog.id.desc()).limit(limit)).all()
+        return list(reversed(newest))
 
     def stream_logs(
         self,

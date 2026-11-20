@@ -1,9 +1,7 @@
 import logging
-import threading
 import time
 from collections.abc import Callable
-from contextlib import ExitStack, nullcontext
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from rich.console import Console
 from sqlalchemy import Engine
@@ -11,118 +9,97 @@ from sqlalchemy import Engine
 from config.events import EventConfig
 from db.sunbeamdb.queued_writer import QueuedEventWriter
 from db.sunbeamdb.writer import EventWriter
-from db.telemetrydb.protocols import IngressObserver, TimeProvider
+from db.telemetrydb.reader import IngressInterrupted
+from db.timeutil import utcnow
 from orchestration.control import ServerlessWorkerControl, WorkerControl
-from pipeline.output import IngressProgressReporter, MetricsReporter, OutputManager, RichReplayOutputManager
-from pipeline.pipeline import Pipeline
-from pipeline.pipeline_generator import (
-    IngressFactory,
-    OfflineIngressFactory,
-    RealtimeIngressFactory,
-    generate_pipelines,
-)
-from pipeline.protocols import FrameWriter
-from pipeline.replay_progress import ReplayProgress
-from pipeline.scheduler import RealtimeScheduler, ReplayScheduler
+from pipeline.checkpoint import CheckpointState
+from pipeline.output import MetricsReporter, OutputManager
+from pipeline.pipeline_generator import PipelinePlan
+from pipeline.progress import RunProgress
+from pipeline.protocols import Checkpoint, FrameWriter
+from pipeline.run_log import RunLogHandler
+from pipeline.scheduler import Scheduler, first_whole_second
 from pipeline.timing import TimingStats
-from stage.stage_library import StageLibrary
 from state.state import State
 
 logger = logging.getLogger("sunbeam.worker")
 
-# Warn if telemetry covers noticeably less than the event window
-REPLAY_TRIM_WARNING = timedelta(seconds=5)
 
-# How often a replay reports its progress to the server (2 Hz), since one can be over in seconds
-REPLAY_REPORT_INTERVAL_S = 0.5
-
-
-def replay_window_for(event: EventConfig) -> tuple[datetime, datetime] | None:
-    """ The window to replay a past event over, or None to run it live. """
-    if event.ends_at is None or not event.is_past():
-        return None
-
-    return event.starts_at, event.ends_at
+# How often a run saves a checkpoint (wall-clock). A resumed run redoes at most this much work, which it does
+# far faster than realtime.
+CHECKPOINT_INTERVAL_S = 10.0
 
 
-def build_event_pipelines(
-        event: EventConfig,
-        *,
-        replay_window: tuple[datetime, datetime] | None = None,
-        ingress_observer: IngressObserver | None = None,
-        stage_library: StageLibrary | None = None,
-) -> tuple[list[Pipeline], list[Pipeline]]:
-    """
-    Build the compute and ingress pipelines for an event from its
-    configuration (its database row + stage registry). With a replay window the
-    ingress fetches that whole window up front; otherwise it polls live.
-    """
-    stage_library = stage_library or StageLibrary(event.pipeline_edition)
+class LiveFlag:
+    """ Whether the run has caught up with the wall clock; stages are built before the scheduler that knows. """
 
-    pipeline_stages = [stage(event_name=event.name) for stage in stage_library.get_stages_by_names(event.stages)]
+    def __init__(self) -> None:
+        self.scheduler: Scheduler | None = None
 
-    logger.info(
-        "Loaded %d stages for event %r: %s",
-        len(pipeline_stages), event.name, event.stages,
-    )
-
-    ingress_factory: IngressFactory
-    if replay_window is not None:
-        start, end = replay_window
-        ingress_factory = OfflineIngressFactory(stage_library, start, end, observer=ingress_observer)
-    else:
-        time_provider: TimeProvider = datetime  # type: ignore[assignment]
-        ingress_factory = RealtimeIngressFactory(stage_library, event.starts_at.date(), time_provider)
-
-    return generate_pipelines(pipeline_stages, ingress_factory)
+    def __call__(self) -> bool:
+        return self.scheduler is not None and self.scheduler.live
 
 
 class Executor:
+    """
+    Runs an event's pipelines from where its last run stopped (or its start) towards its end: as fast as it can
+    through whatever is already in the past, then in step with the wall clock. Saves a checkpoint every few seconds
+    so the next run can do the same.
+    """
+
     def __init__(
             self,
-            pipelines: list[Pipeline],
-            ingress_pipelines: list[Pipeline],
+            plan: PipelinePlan,
             writer: FrameWriter,
             control: WorkerControl | None = None,
             *,
+            start: datetime,
+            end: datetime | None = None,
+            pipeline_edition: str = "",
+            resume_from: tuple[datetime, dict, bool] | None = None,
+            checkpoint_interval_s: float = CHECKPOINT_INTERVAL_S,
             output_manager: OutputManager | None = None,
+            now: Callable[[], datetime] = utcnow,
             monotonic_ns: Callable[[], int] = time.monotonic_ns,
             sleep: Callable[[float], None] = time.sleep,
-            replay_window: tuple[datetime, datetime] | None = None,
-            ingress_reporter: IngressProgressReporter | None = None,
             interactive: bool | None = None,
+            live_flag: LiveFlag | None = None,
+            run_log: RunLogHandler | None = None,
     ):
         """
-        :param replay_window: (start, end) of a past event to replay as fast as possible, or None to run live.
-            A replay runs every ingress pipeline once up front, then the compute pipelines over the window.
-        :param output_manager: Replaces the display and server reporting chosen by _output_managers (for tests)
-        :param ingress_reporter: Displays the up-front ingress queries of a replay; the ingress stages must have
-            been built to report to it
+        :param start: The event's start; ticks are laid out from the first whole second at or after it
+        :param end: The event's end, where the run completes; None to run until stopped
+        :param resume_from: The event's checkpoint, as (watermark, state, complete): the run carries on after it
+        :param output_manager: Replaces the display and server reporting chosen by _make_output_manager (for tests)
         :param interactive: Whether output goes to a terminal that can be redrawn in place; detected if None
+        :param run_log: The handler already holding what the worker logged before it had an event to write to (see
+            sunbeam.py); None for one of its own
         """
         self._control = control or ServerlessWorkerControl()
         self._writer = writer
-        self._pipelines = pipelines
-        self._ingress_pipelines = ingress_pipelines
+        self._plan = plan
+        self._anchor = first_whole_second(start)
+        self._end = end
+        self._resume_from = resume_from
+        self._checkpoint_interval_s = checkpoint_interval_s
         self._output_manager = output_manager
         self._interactive = Console().is_terminal if interactive is None else interactive
+        self._now = now
         self._monotonic_ns = monotonic_ns
         self._sleep = sleep
-        self._replay_window = replay_window
-        self._ingress_reporter = ingress_reporter
+        self._live_flag = live_flag or LiveFlag()
+        self._run_log = run_log
         self._state = State()
+        self._checkpoint_state = CheckpointState(pipeline_edition, plan, self._state)
+        self._scheduler: Scheduler | None = None
+        self._last_checkpoint_ns = monotonic_ns()
 
         logger.info(
-            "Executor got %d compute pipeline(s) and %d ingress pipeline(s): %s",
-            len(self._pipelines), len(self._ingress_pipelines),
-            [p.name for p in [*self._pipelines, *self._ingress_pipelines]],
+            "Executor got %d pipeline(s): %s",
+            len(plan.pipelines), {pipeline.name: pipeline.stage_names for pipeline in plan.pipelines},
         )
 
-        self._timing = TimingStats({p.name: p for p in [*self._pipelines, *self._ingress_pipelines]})
-
-        # Set by a realtime ingress thread that crashed, which stops the compute scheduler
-        self._ingress_error: Exception | None = None
-        self._ingress_threads: list[threading.Thread] = []
+        self._timing = TimingStats({pipeline.name: pipeline for pipeline in plan.pipelines})
 
     @classmethod
     def from_event(
@@ -131,45 +108,78 @@ class Executor:
             engine: Engine,
             reprocess: bool = False,
             control: WorkerControl | None = None,
+            *,
+            query=None,
+            **overrides,
     ) -> "Executor":
-        replay_window = replay_window_for(event)
+        """
+        An executor for one event, writing to the Sunbeam database. Claims the event (so no other worker can write
+        it), finds where its last run left off from the event's checkpoint, and builds its plan to start reading
+        telemetry there. Writes go through a QueuedEventWriter, so the run doesn't wait on the database. If building
+        the plan fails, the event is released again.
 
-        # Before the writer, which touches the event: a stage that can't be built mustn't cost it its samples
-        ingress_reporter = IngressProgressReporter() if replay_window is not None else None
-        pipelines, ingress_pipelines = build_event_pipelines(
-            event, replay_window=replay_window, ingress_observer=ingress_reporter,
+        :param event: The event's configuration (its database row)
+        :param engine: The Sunbeam database
+        :param reprocess: Start from the event's beginning, replacing its samples, rather than resuming
+        :param control: How the worker hears from and reports to the server; defaults to running without one
+        :param query: Replaces the InfluxDB query, for tests
+        :param overrides: Passed to the constructor (clocks, output manager, checkpoint interval), for tests
+        :raises EventBusy: Another worker is writing the event
+        :raises ValueError: The event doesn't exist, or its stages don't make a valid plan
+        """
+        control = control or ServerlessWorkerControl()
+
+        # Claims the event; nothing of the event's changes until the first write
+        event_writer = EventWriter(
+            event.name, engine, reprocess=reprocess, worker_run_id=getattr(control, "worker_run_id", None),
         )
-
-        # A replay rewrites the whole event, so samples from any earlier run must be wiped first or they collide with
-        # the new ones. Live runs only wipe when asked to, since they may be resuming an ongoing event.
-        wipe = reprocess or replay_window is not None
-        writer = QueuedEventWriter(EventWriter(event.name, engine, reprocess=wipe))
+        try:
+            resume_from = event_writer.resume_from
+            live_flag = LiveFlag()
+            plan = PipelinePlan.for_event(
+                event,
+                read_from=(resume_from[0] if resume_from else first_whole_second(event.starts_at)),
+                is_live=live_flag,
+                should_stop=control.should_stop,
+                query=query,
+                now=overrides.get("now"),
+            )
+        except BaseException:
+            event_writer.close()
+            raise
 
         return cls(
-            pipelines, ingress_pipelines, writer, control,
-            replay_window=replay_window, ingress_reporter=ingress_reporter,
+            plan, QueuedEventWriter(event_writer), control,
+            start=event.starts_at, end=event.ends_at, pipeline_edition=event.pipeline_edition,
+            resume_from=resume_from, live_flag=live_flag, **overrides,
         )
 
     def run(self) -> None:
-        """ Run until the replay window ends, the server says to stop, or something fails; then report which. """
+        """ Run until the event's end, a stop request, or a failure; then report which. """
         logger.info("Starting worker control.")
         self._control.start()
 
+        log_handler = self._run_log or RunLogHandler()
+        sunbeam_logger = logging.getLogger("sunbeam")
+        if log_handler not in sunbeam_logger.handlers:
+            sunbeam_logger.addHandler(log_handler)
+        log_handler.attach(self._writer.write_log)
+
         error: Exception | None = None
-        stopped_by_server = False
+        finished = False
         try:
-            if self._replay_window is not None:
-                self._run_replay(*self._replay_window)
-            else:
-                self._run_realtime()
-            stopped_by_server = self._control.should_stop() and self._ingress_error is None
+            try:
+                finished = self._run()
+            except IngressInterrupted:
+                pass
+            # Everything up to the watermark is done, so the next run can start right after it
+            self._save_checkpoint(complete=finished and self._end is not None)
         except Exception as exc:
+            logger.exception("Run failed")
             error = exc
 
-        # Whatever ended the compute scheduler, tell the ingress schedulers to exit too, and wait for them
-        self._control.request_stop()
-        for thread in self._ingress_threads:
-            thread.join(timeout=5)
+        # Nothing more is written to the run's log once the writer is closing
+        log_handler.detach()
 
         # Only report once everything is written, so a run is never shown as completed before its data is
         try:
@@ -180,164 +190,109 @@ class Executor:
                 error = exc
             else:
                 logger.exception("Database writer also failed")
+        finally:
+            sunbeam_logger.removeHandler(log_handler)
 
-        self._report_outcome(error, stopped_by_server)
+        self._report_outcome(error, finished)
         self._control.stop()
 
         if error is not None:
             raise error
 
-    def _report_outcome(self, error: Exception | None, stopped_by_server: bool) -> None:
+    @property
+    def _watermark(self) -> datetime | None:
+        if self._scheduler is not None and self._scheduler.watermark is not None:
+            return self._scheduler.watermark
+        return self._resume_from[0] if self._resume_from else None
+
+    def _report_outcome(self, error: Exception | None, finished: bool) -> None:
+        reached = f"{self._watermark:%Y-%m-%d %H:%M:%S} UTC" if self._watermark else "its start"
+
         if error is not None:
             success, message = False, f"Worker failed: {error}"
-        elif self._ingress_error is not None:
-            success, message = False, f"Ingress pipeline crashed: {self._ingress_error}"
-        elif stopped_by_server:
-            success, message = False, "Worker stopped by server."
+        elif not finished:
+            success, message = False, f"Worker stopped at {reached}; the next run resumes from there."
+        elif self._scheduler is None:
+            success, message = True, f"Event was already processed through {reached}; reprocess to do it again."
         else:
-            success, message = True, "Pipeline completed."
+            success, message = True, f"Event processed through {reached}."
 
-        (logger.info if success else logger.error)(message)
+        # A requested stop isn't an error: it's how every run of an event with no end finishes
+        (logger.error if error is not None else logger.info)(message)
         self._control.complete(success=success, message=message)
 
-    def _handle_pipeline_output(self, pipeline, frame, timestamp):
-        self._writer.write_frame(frame)
+    def _save_checkpoint(self, *, complete: bool = False) -> None:
+        if self._scheduler is None:
+            return
+        watermark = self._watermark or self._anchor
+        state = self._checkpoint_state.snapshot()
+        self._writer.write_checkpoint(Checkpoint(watermark=watermark, state=state, complete=complete))
+        self._last_checkpoint_ns = self._monotonic_ns()
 
-    def _should_stop(self) -> bool:
-        return self._control.should_stop() or self._ingress_error is not None
-
-    def _output_managers(self, replay: ReplayProgress | None = None) -> list[OutputManager]:
-        """
-        Server reports always (ServerlessWorkerControl drops them). In a terminal: a progress bar for a replay, or
-        the live timing table for a realtime run. Otherwise: log lines.
-        """
+    def _make_output_manager(self, progress: RunProgress) -> OutputManager:
+        """ Server reports always (ServerlessWorkerControl drops them). In a terminal, the live timing table;
+        otherwise log lines. """
         if self._output_manager is not None:
-            return [self._output_manager]
+            return self._output_manager
 
-        writer_stats = getattr(self._writer, "stats", None)
-
-        if replay is None:
-            return [MetricsReporter(
-                self._timing, self._control,
-                report_interval_s=1.0 if self._interactive else 5.0,
-                log_interval_s=None if self._interactive else 5.0,
-                table=self._interactive,
-                writer_stats=writer_stats,
-            )]
-
-        reporter = MetricsReporter(
+        return MetricsReporter(
             self._timing, self._control,
-            report_interval_s=REPLAY_REPORT_INTERVAL_S,
+            report_interval_s=1.0,
             log_interval_s=None if self._interactive else 5.0,
-            writer_stats=writer_stats,
-            replay=replay,
-        )
-        if self._interactive:
-            return [RichReplayOutputManager(replay, writer_stats=writer_stats), reporter]
-        return [reporter]
-
-    def _run_scheduler(self, scheduler, managers: list[OutputManager]) -> None:
-        with ExitStack() as stack:
-            entered = [stack.enter_context(manager) for manager in managers]
-
-            def on_tick(timestamp: datetime) -> None:
-                for manager in entered:
-                    manager.on_tick(timestamp)
-
-            scheduler.run(
-                self._state,
-                on_tick=on_tick,
-                on_output=self._handle_pipeline_output,
-                should_stop=self._should_stop,
-            )
-
-    def _replay_bounds(self, event_start: datetime, event_end: datetime) -> tuple[datetime, datetime] | None:
-        """ The part of the event window for which every ingressed signal has data. """
-        data_bounds = self._state.timeseries_bounds()
-        if data_bounds is None:
-            return None
-
-        data_start, data_end = data_bounds
-        start = max(event_start, data_start)
-        end = min(event_end, data_end)
-
-        if end <= start:
-            return None
-
-        trimmed = (start - event_start) + (event_end - end)
-        if trimmed > REPLAY_TRIM_WARNING:
-            logger.warning(
-                "Telemetry only covers %s -> %s of event window %s -> %s; processing the covered range only.",
-                f"{start:%Y-%m-%d %H:%M:%S}", f"{end:%Y-%m-%d %H:%M:%S}",
-                f"{event_start:%Y-%m-%d %H:%M:%S}", f"{event_end:%Y-%m-%d %H:%M:%S}",
-            )
-
-        return start, end
-
-    def _run_replay(self, event_start: datetime, event_end: datetime) -> None:
-        # Offline ingress fetches the whole event in one go, so it runs once up front rather than on a schedule
-        self._control.set_message("Fetching telemetry from InfluxDB")
-        with self._ingress_reporter or nullcontext():
-            for pipeline in self._ingress_pipelines:
-                for frame in pipeline.run(self._state, event_start):
-                    self._handle_pipeline_output(pipeline, frame, event_start)
-
-        bounds = self._replay_bounds(event_start, event_end)
-        if bounds is None:
-            raise RuntimeError("No telemetry found for the event window; nothing to process.")
-
-        # The fetched telemetry is queued to be written as raw samples. Let it finish first: the replay's own writes
-        # would queue behind it anyway, stalling the first tick (and every report) until it's done.
-        wait_until_written = getattr(self._writer, "wait_until_written", None)
-        if wait_until_written is not None:
-            self._control.set_message("Writing the fetched telemetry to the database")
-            logger.info("Writing the fetched telemetry to the database.")
-            write_start = time.monotonic()
-            wait_until_written(self._should_stop)
-            logger.info("Wrote the fetched telemetry in %.1f s.", time.monotonic() - write_start)
-
-        start, end = bounds
-        scheduler = ReplayScheduler(
-            self._pipelines, observer=self._timing,
-            now_wall=start, end_wall=end, monotonic_ns=self._monotonic_ns,
+            table=self._interactive,
+            writer_stats=getattr(self._writer, "stats", None),
+            progress=progress,
+            health=self._health,
         )
 
-        window = f"{start:%Y-%m-%d %H:%M:%S} -> {end:%Y-%m-%d %H:%M:%S} UTC"
-        wall_start = time.monotonic()
-        logger.info("Starting replay of %s.", window)
-        self._control.set_message(f"Replaying {window}")
-        self._run_scheduler(scheduler, self._output_managers(ReplayProgress(start, end)))
-        logger.info("Replayed %s in %.1f s.", window, time.monotonic() - wall_start)
-
-    def _run_realtime(self) -> None:
-        # One scheduler (and one thread) per ingress pipeline: ingress runs are blocking I/O, so a slow query in one
-        # frequency bin must not stall the others. run() joins them on the way out.
-        self._ingress_threads = [
-            threading.Thread(
-                target=self._run_ingress,
-                args=(self._make_realtime_scheduler([pipeline]),),
-                name=f"sunbeam-ingress-{i}",
-                daemon=True,
-            )
-            for i, pipeline in enumerate(self._ingress_pipelines)
+    def _health(self) -> list[dict]:
+        """ Every stage's current health issues (see Stage.health), for the dashboard's health badge. """
+        return [
+            {"stage": stage.stage_name, "subject": issue.subject, "problem": issue.problem,
+             "since": issue.since.isoformat() if issue.since else None}
+            for stage in self._plan.stages
+            for issue in stage.health()
         ]
 
-        logger.info("Starting %d ingress scheduler(s).", len(self._ingress_threads))
-        for thread in self._ingress_threads:
-            thread.start()
+    def _run(self) -> bool:
+        """ :return bool: True if the event's end was reached, False if the run was stopped first """
+        watermark = None
+        if self._resume_from is not None:
+            watermark, saved, complete = self._resume_from
+            if complete and (self._end is None or watermark >= self._end):
+                return True
 
-        logger.info("Starting compute scheduler.")
-        self._run_scheduler(self._make_realtime_scheduler(self._pipelines), self._output_managers())
+            self._checkpoint_state.restore(saved)
+            logger.info("Resuming from the checkpoint at %s.", watermark)
 
-    def _run_ingress(self, scheduler: RealtimeScheduler) -> None:
-        try:
-            scheduler.run(self._state, on_output=self._handle_pipeline_output, should_stop=self._should_stop)
-        except Exception as exc:
-            logger.exception("Ingress scheduler crashed")
-            self._ingress_error = exc
-
-    def _make_realtime_scheduler(self, pipelines: list[Pipeline]) -> RealtimeScheduler:
-        return RealtimeScheduler(
-            pipelines, observer=self._timing,
-            monotonic_ns=self._monotonic_ns, sleep=self._sleep,
+        scheduler = self._scheduler = self._live_flag.scheduler = Scheduler(
+            self._plan.pipelines, observer=self._timing,
+            anchor=self._anchor, after=watermark, end=self._end, live_delay_s=self._plan.live_delay_s,
+            now=self._now, sleep=self._sleep, monotonic_ns=self._monotonic_ns,
         )
+
+        if self._plan.startup is not None:
+            for frame in self._plan.startup.run(self._state, watermark or self._anchor):
+                self._writer.write_frame(frame)
+
+        progress = RunProgress(self._anchor, self._end, resumed_from=watermark, now=self._now)
+        checkpoint_interval_ns = int(self._checkpoint_interval_s * 1_000_000_000)
+
+        with self._make_output_manager(progress) as output:
+
+            def on_tick(timestamp: datetime) -> None:
+                progress.update(timestamp, live=scheduler.live, behind_s=scheduler.behind_s())
+                output.on_tick(timestamp)
+                if self._monotonic_ns() - self._last_checkpoint_ns >= checkpoint_interval_ns:
+                    self._save_checkpoint()
+
+            started = time.monotonic()
+            logger.info("Starting at %s, %s.", scheduler.next_timestamp, f"to {self._end}" if self._end else "with no end")
+            finished = scheduler.run(
+                self._state,
+                on_tick=on_tick,
+                on_output=lambda pipeline, frame, timestamp: self._writer.write_frame(frame),
+                should_stop=self._control.should_stop,
+            )
+            logger.info("%s after %.1f s.", "Reached the event's end" if finished else "Stopped", time.monotonic() - started)
+            return finished

@@ -9,7 +9,7 @@ pytest.importorskip("docker")
 from docker.errors import DockerException
 from fastapi.testclient import TestClient
 
-from db.sunbeamdb.models import Event, EventStatus, Sample, WorkerRun, WorkerStatus
+from db.sunbeamdb.models import Event, EventCheckpoint, RunLog, Sample, WorkerRun, WorkerStatus
 from server.deps import get_db
 from server.routes.workers import get_worker_service
 from server.services.metrics_cache import MetricsCache
@@ -117,13 +117,35 @@ class TestEventRoutes:
     def test_get_unknown_event_is_404(self, client):
         assert client.get("/events/999999").status_code == 404
 
-    def test_ongoing_event_is_not_a_replay(self, client, seeded_event):
-        assert client.get(f"/events/{seeded_event.event_id}").json()["is_replay"] is False
+    def test_event_without_an_end_has_not_ended(self, client, seeded_event):
+        assert client.get(f"/events/{seeded_event.event_id}").json()["has_ended"] is False
 
-    def test_past_event_is_a_replay(self, client, session_factory, seeded_event):
+    def test_past_event_has_ended(self, client, session_factory, seeded_event):
         end_event(session_factory, seeded_event)
 
-        assert client.get(f"/events/{seeded_event.event_id}").json()["is_replay"] is True
+        assert client.get(f"/events/{seeded_event.event_id}").json()["has_ended"] is True
+
+    def test_status_follows_the_checkpoint_and_the_workers(self, client, session_factory, seeded_event, make_worker):
+        def status():
+            event = client.get(f"/events/{seeded_event.event_id}").json()
+            return event["status"], event["processed_through"]
+
+        assert status() == ("unprocessed", None)
+
+        with session_factory() as session:
+            session.add(EventCheckpoint(event_id=seeded_event.event_id, watermark=datetime(2026, 7, 1, 12, 30)))
+            session.commit()
+        assert status() == ("partial", "2026-07-01T12:30:00")
+
+        worker_id = make_worker(status=WorkerStatus.RUNNING)
+        assert status()[0] == "ongoing"
+
+        # However the run ended (here it just died), the event is where its checkpoint says
+        with session_factory() as session:
+            session.get(WorkerRun, worker_id).status = WorkerStatus.LOST
+            session.get(EventCheckpoint, seeded_event.event_id).complete = True
+            session.commit()
+        assert status()[0] == "processed"
 
     def test_new_event_has_not_run(self, client, seeded_event):
         event = client.get(f"/events/{seeded_event.event_id}").json()
@@ -142,7 +164,6 @@ class TestEventRoutes:
 
     def test_sample_count_counts_the_events_samples(self, client, session_factory, seeded_event):
         with session_factory() as session:
-            session.get(Event, seeded_event.event_id).status = EventStatus.PROCESSED
             session.add_all([
                 Sample(event_id=seeded_event.event_id, signal_id=signal_id, ts=datetime(2026, 7, 1, 12), value_f64=1.0)
                 for signal_id in seeded_event.signal_ids.values()
@@ -384,27 +405,27 @@ class TestMetricsRoutes:
         assert body["idle_pct"] == 90.0
         assert body["reported_at"] is not None
 
-    def test_replay_progress_round_trips(self, client, make_worker):
+    def test_progress_round_trips(self, client, make_worker):
         worker_id = make_worker()
         replay = {
             "start": "2024-07-16T15:00:00Z", "end": "2024-07-16T21:53:49Z",
-            "current": "2024-07-16T17:41:06Z", "fraction": 0.39,
+            "current": "2024-07-16T17:41:06Z", "fraction": 0.39, "live": False, "behind_s": 100.0,
             "processed_s": 9666.0, "total_s": 24829.0, "elapsed_s": 11.6,
             "speed": 833.3, "eta_s": 18.2,
         }
 
-        client.post(f"/workers/{worker_id}/metrics", json={**METRICS_PAYLOAD, "replay": replay})
+        client.post(f"/workers/{worker_id}/metrics", json={**METRICS_PAYLOAD, "progress": replay})
         body = client.get(f"/workers/{worker_id}/metrics").json()
 
-        assert body["replay"]["fraction"] == 0.39
-        assert body["replay"]["speed"] == 833.3
+        assert body["progress"]["fraction"] == 0.39
+        assert body["progress"]["speed"] == 833.3
 
-    def test_realtime_metrics_have_no_replay_progress(self, client, make_worker):
+    def test_progress_is_optional(self, client, make_worker):
         worker_id = make_worker()
 
         client.post(f"/workers/{worker_id}/metrics", json=METRICS_PAYLOAD)
 
-        assert client.get(f"/workers/{worker_id}/metrics").json()["replay"] is None
+        assert client.get(f"/workers/{worker_id}/metrics").json()["progress"] is None
 
     def test_report_for_terminal_worker_is_404(self, client, make_worker):
         worker_id = make_worker(status=WorkerStatus.COMPLETED)
@@ -439,6 +460,48 @@ class TestLogsRoutes:
         worker_id = make_worker()
 
         assert client.get(f"/workers/{worker_id}/logs").status_code == 404
+
+    def test_logs_of_a_removed_container_come_from_what_was_saved(self, client, session_factory, make_worker):
+        worker_id = make_worker(status=WorkerStatus.COMPLETED, container_id="removed", log_tail="a\nb\nc")
+
+        assert client.get(f"/workers/{worker_id}/logs", params={"tail": 2}).json()["lines"] == ["b", "c"]
+
+    def test_run_log_lists_what_the_worker_kept(self, client, session_factory, seeded_event, make_worker):
+        worker_id = make_worker()
+        with session_factory() as session:
+            session.add_all([
+                RunLog(
+                    event_id=seeded_event.event_id, worker_run_id=worker_id, logged_at=datetime(2026, 7, 1, 12, 0, i),
+                    data_ts=datetime(2026, 7, 1, 11), level="WARNING", source="PackPower", message=f"message {i}",
+                )
+                for i in range(3)
+            ])
+            session.commit()
+
+        entries = client.get(f"/workers/{worker_id}/run-log", params={"limit": 2}).json()
+
+        assert [entry["message"] for entry in entries] == ["message 1", "message 2"]
+        assert entries[0]["source"] == "PackPower" and entries[0]["data_ts"] is not None
+        assert client.get(f"/workers/{uuid.uuid4()}/run-log").status_code == 404
+
+        after = client.get(f"/workers/{worker_id}/run-log", params={"after": entries[0]["id"]}).json()
+        assert [entry["message"] for entry in after] == ["message 2"]
+
+    def test_the_worker_list_carries_each_active_runs_health(self, client, make_worker):
+        finished = make_worker(status=WorkerStatus.COMPLETED)
+        troubled = make_worker()
+        issue = {"stage": "Ingress_1Hz", "subject": "PackVoltage", "problem": "No data", "since": "2024-07-16T21:53:49Z"}
+        MetricsCache.set(troubled, {"health": [issue]})
+        MetricsCache.set(finished, {"health": [issue]})
+        try:
+            health = {worker["id"]: worker["health"] for worker in client.get("/workers").json()}
+        finally:
+            MetricsCache.clear(troubled)
+            MetricsCache.clear(finished)
+
+        # A run that has ended has no health: what was wrong while it ran has stopped mattering
+        assert health[str(finished)] is None
+        assert health[str(troubled)] == [issue]
 
     def test_stream_logs_emits_sse_lines(self, client, seeded_event):
         worker = launch_worker(client, seeded_event)

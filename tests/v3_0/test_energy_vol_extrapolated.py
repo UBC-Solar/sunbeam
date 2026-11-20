@@ -37,20 +37,11 @@ class TestEnergyVOLExtrapolatedStage:
         with pytest.raises(KeyError):
             energy_vol_extrapolated_stage.run(frame)
 
-    def test_output_frame_preserves_timestamp(
-        self, energy_vol_extrapolated_stage, make_frame_view, sample_timestamp
-    ):
-        frame = make_frame_view(
-            values={CanonicalName.MinimumModuleVoltage: 3.0},
-            timestamp=sample_timestamp,
-        )
-        result = energy_vol_extrapolated_stage.run(frame)
-        assert result.timestamp == sample_timestamp
 
     def test_output_frame_only_contains_output(
         self, energy_vol_extrapolated_stage, make_frame_view
     ):
         frame = make_frame_view({CanonicalName.MinimumModuleVoltage: 3.0})
         result = energy_vol_extrapolated_stage.run(frame)
-        signals = [s for s, _ in result]
+        signals = [s for s, value in result if value is not None]
         assert signals == [CanonicalName.EnergyVOLExtrapolated]

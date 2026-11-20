@@ -21,7 +21,9 @@ export function LaunchDialog({event, connections, onCancel, onLaunch}: LaunchDia
   const needsGitRef = event.unregistered_stages.length > 0;
   const [source, setSource] = useState<"local" | "git">(needsGitRef ? "git" : "local");
   const [gitRef, setGitRef] = useState("");
-  const [reprocess, setReprocess] = useState(event.is_replay);
+  // With nothing processed yet there's nothing to resume, and so nothing to choose
+  const canResume = event.processed_through !== null && event.status !== "processed";
+  const [reprocess, setReprocess] = useState(event.status === "processed");
   const [launching, setLaunching] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -41,8 +43,7 @@ export function LaunchDialog({event, connections, onCancel, onLaunch}: LaunchDia
       await onLaunch({
         influxConnectionId: connectionId,
         sourceRef: source === "git" ? gitRef.trim() : null,
-        // The server forces reprocess for replays too; sending it keeps the request honest
-        reprocess: reprocess || event.is_replay,
+        reprocess,
       });
     } catch (err) {
       setError((err as Error).message);
@@ -64,7 +65,7 @@ export function LaunchDialog({event, connections, onCancel, onLaunch}: LaunchDia
         <h2 id="launch-title">Launch worker</h2>
         <p className="text-secondary modal-subtitle">
           {event.name} · pipeline {event.pipeline_edition} ·{" "}
-          {event.is_replay ? "Replay of a past event" : "Realtime: runs until stopped"}
+          {event.has_ended ? "Ended: runs to its end" : event.ends_at ? "Runs live until its end" : "Runs live until stopped"}
         </p>
 
         {error && <div className="error-banner">Couldn't launch: {error}</div>}
@@ -130,16 +131,19 @@ export function LaunchDialog({event, connections, onCancel, onLaunch}: LaunchDia
         <label className="field field-checkbox">
           <input
             type="checkbox"
-            checked={reprocess || event.is_replay}
-            disabled={event.is_replay}
+            checked={reprocess}
             onChange={(e) => setReprocess(e.target.checked)}
           />
           <span>
             <span className="field-label">Reprocess</span>
             <span className="field-hint">
-              {event.is_replay
-                ? "Always on for replays: they rewrite the whole event."
-                : "Delete the event's earlier samples before writing."}
+              {reprocess
+                ? "Starts from the event's beginning, replacing its samples as it goes."
+                : canResume
+                  ? `Resumes from ${new Date(event.processed_through!).toISOString().slice(0, 19).replace("T", " ")} UTC, where its last run stopped.`
+                  : event.status === "processed"
+                    ? "The event is already processed to its end: without this there is nothing to do."
+                    : "Nothing is processed yet, so the run starts from the event's beginning either way."}
             </span>
           </span>
         </label>

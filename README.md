@@ -1,17 +1,19 @@
 # Sunbeam
 
 UBC Solar's telemetry pipeline. It reads raw CAN telemetry from InfluxDB, live or for a past event, runs it through
-a graph of **stages** (power, energy, efficiency, position, ...) at their own frequencies, and stores the results in
+a graph of **stages** (power, energy, efficiency, position, ...) on their own schedules, and stores the results in
 TimescaleDB. A server launches and supervises the workers that do this, and serves the results over REST and
 server-sent events.
 
 ## How it works
 
 A **worker** (`sunbeam.py`) runs one event. It reads the event from Postgres, builds a dependency graph from its
-stages' declared inputs and outputs, and splits it into same-rate pipelines, each scheduled at its frequency.
-Signals no stage produces come from generated **ingress** stages that read InfluxDB. An ongoing event runs in
-**realtime**, polling InfluxDB with the wall clock; a past event is **replayed**, fetched whole and processed as fast
-as possible. Output goes through a batching writer into the `sample` table.
+stages' declared inputs and outputs, and splits it into same-rate pipelines, each on its own schedule. Signals no
+stage produces come from generated **ingress** stages that read InfluxDB. There is one way of running: the worker
+works through whatever of the event is already in the past as fast as it can, then follows the wall clock, until
+the event's end (or, with no end, until stopped). Output goes through a batching writer into the `sample` table,
+with a **checkpoint** every ten seconds, so a worker that stops or dies can be launched again and carries on from
+where it was.
 
 The **server** (`server/`, FastAPI) launches workers as Docker containers, supervises them with heartbeats and a
 watchdog, and serves the data. Workers can also run by hand, reporting to the server or with none at all. The
@@ -46,8 +48,8 @@ uv run sunbeam.py --event_name realtime --serverless   # plus the --influx-* set
 ```
 config/         The environment (Context), loading a worker's event, creating its signals
 state/          State, the latest value of every signal, and the Frame views stages see
-stage/          The Stage base class, StageLibrary, stage_registry.toml, and each edition's stages
-pipeline/       Graph building, scheduling, the Executor, metrics, worker Dockerfiles
+stage/          The Stage base class, triggers, Memory, StageContext, StageLibrary, and each edition's stages
+pipeline/       Graph building, scheduling, the Executor, checkpoints, metrics, worker Dockerfiles
 orchestration/  The worker's side of the server protocol
 db/             SQLAlchemy models, sample writers, InfluxDB readers
 server/         The FastAPI app: routes and services

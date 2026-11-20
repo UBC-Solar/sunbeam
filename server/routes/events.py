@@ -20,12 +20,13 @@ def get_sample_counts(request: Request) -> SampleCounts:
 @router.get("", response_model=list[EventRead])
 def list_events(db: Session = Depends(get_db), counts: SampleCounts = Depends(get_sample_counts)):
     """
-    Newest-starting first. `status` is `ongoing` from when a worker starts writing the event and `processed` once it
-    has finished, whether or not the run succeeded: that's the status of its worker run (`GET /workers`).
+    Newest-starting first. `status` is `ongoing` while a worker is running the event; otherwise `processed` if it
+    has been processed to its end, `partial` if a run stopped part of the way (`processed_through` says where, and
+    the next run resumes from there), and `unprocessed` if nothing has been written.
     """
     events = db.scalars(select(Event).order_by(Event.starts_at.desc())).all()
     running = _running_event_ids(db)
-    return [_event_read(event, event.id in running, counts.count(db, event)) for event in events]
+    return [_event_read(db, event, event.id in running, counts) for event in events]
 
 
 @router.post("", response_model=EventRead, status_code=201)
@@ -43,13 +44,13 @@ def create_event(
     worker missing one fails, naming it.
     """
     event = event_service.create_event(db, **payload.model_dump())
-    return _event_read(event, False, counts.count(db, event))
+    return _event_read(db, event, False, counts)
 
 
 @router.get("/{event_id}", response_model=EventRead)
 def get_event(event_id: int, db: Session = Depends(get_db), counts: SampleCounts = Depends(get_sample_counts)):
     event = event_service.get_event(db, event_id)
-    return _event_read(event, event.id in _running_event_ids(db), counts.count(db, event))
+    return _event_read(db, event, event.id in _running_event_ids(db), counts)
 
 
 @router.patch("/{event_id}", response_model=EventRead)
@@ -61,11 +62,11 @@ def update_event(
 ):
     """
     Only the fields sent change; send `"ends_at": null` to make the event ongoing. Checked as for create, and 409
-    while the event has an active worker. Applies from the next run: a replay rewrites everything, but a realtime run
-    appends, so launch it with `reprocess` after changing its stages.
+    while the event has an active worker. Applies from the next run, which resumes from the event's checkpoint: after
+    changing its stages or start, launch with `reprocess` (a worker refuses to resume with different stages).
     """
     event = event_service.update_event(db, event_id, payload.model_dump(exclude_unset=True))
-    return _event_read(event, False, counts.count(db, event))
+    return _event_read(db, event, False, counts)
 
 
 @router.delete("/{event_id}", status_code=204)
@@ -86,7 +87,8 @@ def _registered_stages(pipeline_edition: str) -> list[str]:
         return []
 
 
-def _event_read(event: Event, running: bool, sample_count: int) -> EventRead:
+def _event_read(db: Session, event: Event, running: bool, counts: SampleCounts) -> EventRead:
+    status, processed_through, written_at = event_service.progress_of(db, event, running)
     return EventRead(
         id=event.id,
         name=event.name,
@@ -97,8 +99,9 @@ def _event_read(event: Event, running: bool, sample_count: int) -> EventRead:
         pipeline_edition=event.pipeline_edition,
         stages=event.stages,
         unregistered_stages=[stage for stage in event.stages if stage not in _registered_stages(event.pipeline_edition)],
-        status=event.status,
-        is_replay=event.is_past(),
+        status=status,
+        processed_through=processed_through,
+        has_ended=event.is_past(),
         running=running,
-        sample_count=sample_count,
+        sample_count=counts.count(db, event, (status, written_at)),
     )

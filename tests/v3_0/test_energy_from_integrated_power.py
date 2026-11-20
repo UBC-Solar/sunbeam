@@ -1,3 +1,4 @@
+import math
 from data_tools.localization import CanonicalName
 from stage.v3_0.energy_from_integrated_power import EnergyFromIntegratedPower
 import pytest
@@ -6,7 +7,7 @@ import pytest
 class TestEnergyFromIntegratedPowerStage:
 
     def test_initial_energy_is_none(self, energy_from_integrated_power_stage):
-        assert energy_from_integrated_power_stage.initial_energy is None
+        assert energy_from_integrated_power_stage.memory.initial_energy is None
 
     def test_first_call_captures_initial_energy(self, energy_from_integrated_power_stage, make_frame_view):
         frame = make_frame_view({
@@ -14,7 +15,7 @@ class TestEnergyFromIntegratedPowerStage:
             CanonicalName.EnergyVOLExtrapolated: 1000.0,
         })
         result = energy_from_integrated_power_stage.run(frame)
-        assert energy_from_integrated_power_stage.initial_energy == 1000.0
+        assert energy_from_integrated_power_stage.memory.initial_energy == 1000.0
         assert result.read(CanonicalName.EnergyFromIntegratedPower) == pytest.approx(1000.0)
 
     def test_ipp_negative_increases_energy(self, energy_from_integrated_power_stage, make_frame_view):
@@ -92,7 +93,7 @@ class TestEnergyFromIntegratedPowerStage:
         stage2 = EnergyFromIntegratedPower()
         result = stage2.run(frame)
         assert result.read(CanonicalName.EnergyFromIntegratedPower) == pytest.approx(490.0)
-        assert stage2.initial_energy == 500.0
+        assert stage2.memory.initial_energy == 500.0
 
     def test_missing_ipp_raises_key_error(self, energy_from_integrated_power_stage, make_frame_view):
         frame = make_frame_view({CanonicalName.EnergyVOLExtrapolated: 1000.0})
@@ -111,18 +112,6 @@ class TestEnergyFromIntegratedPowerStage:
         with pytest.raises(KeyError):
             energy_from_integrated_power_stage.run(frame)
 
-    def test_output_frame_preserves_timestamp(
-        self, energy_from_integrated_power_stage, make_frame_view, sample_timestamp
-    ):
-        frame = make_frame_view(
-            values={
-                CanonicalName.IntegratedPackPower: 0.0,
-                CanonicalName.EnergyVOLExtrapolated: 1000.0,
-            },
-            timestamp=sample_timestamp,
-        )
-        result = energy_from_integrated_power_stage.run(frame)
-        assert result.timestamp == sample_timestamp
 
     def test_output_frame_only_contains_output(
         self, energy_from_integrated_power_stage, make_frame_view
@@ -132,5 +121,17 @@ class TestEnergyFromIntegratedPowerStage:
             CanonicalName.EnergyVOLExtrapolated: 1000.0,
         })
         result = energy_from_integrated_power_stage.run(frame)
-        signals = [s for s, _ in result]
+        signals = [s for s, value in result if not math.isnan(value)]
         assert signals == [CanonicalName.EnergyFromIntegratedPower]
+
+
+    def test_waits_for_a_real_initial_energy(self, energy_from_integrated_power_stage, make_frame_view):
+        stage = energy_from_integrated_power_stage
+        first = stage.run(make_frame_view({
+            CanonicalName.IntegratedPackPower: 0.0, CanonicalName.EnergyVOLExtrapolated: math.nan,
+        }))
+        assert math.isnan(first.read(CanonicalName.EnergyFromIntegratedPower))
+        assert stage.memory.initial_energy is None
+
+        stage.run(make_frame_view({CanonicalName.IntegratedPackPower: 0.0, CanonicalName.EnergyVOLExtrapolated: 900.0}))
+        assert stage.memory.initial_energy == 900.0

@@ -1,17 +1,20 @@
 import argparse
 import logging
 import os
+import signal
 from typing import NoReturn
 
 from sqlalchemy import Engine, create_engine
 
 from config.context import INFLUX_ENV, Context
 from config.events import EventConfig, load_event
+from db.sunbeamdb.writer import EventBusy
 from db.telemetrydb.connection_check import event_window
 from orchestration.bootstrap import build_control
 from orchestration.control import WorkerControl
 from pipeline import Executor
 from pipeline.preflight import run_preflight_checks
+from pipeline.run_log import METRICS, RunLogHandler
 from stage.stage_library import StageLibrary
 
 logger = logging.getLogger("sunbeam.worker")
@@ -50,7 +53,7 @@ def parse_args() -> argparse.Namespace:
         "--reprocess",
         action="store_true",
         default=_env_flag("SUNBEAM_REPROCESS"),
-        help="Reprocess an existing event.",
+        help="Start from the event's beginning, replacing its samples, instead of resuming where its last run stopped.",
     )
     for flag, env in _CONNECTION_FLAGS.items():
         parser.add_argument(f"--{flag}", default=None, help=f"Overrides ${env}.")
@@ -66,7 +69,11 @@ def apply_connection_flags(args: argparse.Namespace) -> None:
             os.environ[env] = value
 
 
-def run(event: EventConfig, control: WorkerControl, engine: Engine, *, reprocess: bool) -> None:
+def run(
+        event: EventConfig, control: WorkerControl, engine: Engine, *, reprocess: bool,
+        run_log: RunLogHandler | None = None,
+) -> None:
+    """ :param run_log: Holding what has been logged so far, for the run's log once the event is claimed """
     # First, as it needs nothing reachable: an event can name stages this code lacks (it may expect another git ref)
     try:
         StageLibrary(event.pipeline_edition).get_stages_by_names(event.stages)
@@ -83,12 +90,24 @@ def run(event: EventConfig, control: WorkerControl, engine: Engine, *, reprocess
         _fail(control, "Preflight failed: " + "; ".join(f"{r.name}: {r.detail}" for r in failures))
 
     try:
-        executor = Executor.from_event(event, engine, reprocess=reprocess, control=control)
+        executor = Executor.from_event(event, engine, reprocess=reprocess, control=control, run_log=run_log)
+    except EventBusy as exc:
+        _fail(control, str(exc))
     except Exception as exc:
         logger.exception("Building the pipeline failed")
         _fail(control, f"Couldn't build the pipeline for {event.name!r}: {exc}")
 
+    # `docker stop` and Ctrl-C end the run like a stop from the server does: at a tick, with a checkpoint, and with
+    # everything queued written
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, lambda received, frame: _stop_on_signal(control, received))
+
     executor.run()
+
+
+def _stop_on_signal(control: WorkerControl, signum: int) -> None:
+    logger.info("Received %s; stopping.", signal.Signals(signum).name)
+    control.request_stop()
 
 
 def _fail(control: WorkerControl, message: str) -> NoReturn:
@@ -99,13 +118,26 @@ def _fail(control: WorkerControl, message: str) -> NoReturn:
 
 
 def main() -> None:
+    # A worker the server launched is always orchestrated
+    launched_by_server = "SUNBEAM_WORKER_RUN_ID" in os.environ
+
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    # The output shows INFO and above, and the timing and progress lines (METRICS) only for a worker started by hand:
+    # one the server launched has them on the dashboard
+    shown = logging.INFO if launched_by_server else METRICS
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(lambda record: record.levelno >= shown)
+
+    # The run's log has everything sunbeam logs, DEBUG included (see RunLogHandler), and from the start, so it has
+    # the startup and preflight too (written once the event is claimed)
+    run_log = RunLogHandler()
+    sunbeam_logger = logging.getLogger("sunbeam")
+    sunbeam_logger.setLevel(logging.DEBUG)
+    sunbeam_logger.addHandler(run_log)
 
     args = parse_args()
     apply_connection_flags(args)
 
-    # A worker the server launched is always orchestrated
-    launched_by_server = "SUNBEAM_WORKER_RUN_ID" in os.environ
     serverless = args.serverless and not launched_by_server
 
     logger.info(
@@ -120,11 +152,12 @@ def main() -> None:
         },
     )
 
-    engine = create_engine(Context().sunbeam_db.build_url(), echo=False)
+    # pool_pre_ping: after the database restarts, a pooled connection is replaced rather than failing a write
+    engine = create_engine(Context().sunbeam_db.build_url(), echo=False, pool_pre_ping=True)
     try:
         event = load_event(engine, args.event_name)
         control = build_control(serverless, event, reprocess=args.reprocess)
-        run(event, control, engine, reprocess=args.reprocess)
+        run(event, control, engine, reprocess=args.reprocess, run_log=run_log)
     finally:
         engine.dispose()
 

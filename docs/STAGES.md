@@ -1,8 +1,8 @@
 # Stages
 
 A **stage** is one computation step in a Sunbeam pipeline: it declares the
-signals it needs, the signals it produces, and the frequency it runs at, and
-implements a pure(ish) function from one to the other. Stages are the unit
+signals it needs, the signals it produces, and when it runs, and
+implements a function from one to the other. Stages are the unit
 everyone actually writes when adding a new derived quantity — this document
 covers the contract, how stages become a running pipeline, and the checklist
 for adding a new one.
@@ -13,159 +13,227 @@ stages, see [`USAGE.md`](USAGE.md).
 
 ## The `Stage` contract
 
-Every stage subclasses `stage.stage.Stage` (`stage/stage.py`) and declares
-four **class-level** attributes:
+Every stage subclasses `stage.stage.Stage` (`stage/stage.py`) and declares four things on the class:
 
 ```python
-from typing import ClassVar
 from data_tools.localization import CanonicalName
-from state.frame import Frame, FrameView
+
 from stage.stage import Stage
+from stage.trigger import Every
+from state.frame import Frame, FrameView
 
-class Array(Stage):
-    stage_name: ClassVar[str] = "Array"
-    inputs: ClassVar[list[CanonicalName]] = [
-        CanonicalName.MPPTInputVoltageA, CanonicalName.MPPTInputCurrentA,
-        CanonicalName.MPPTInputVoltageB, CanonicalName.MPPTInputCurrentB,
-    ]
-    outputs: ClassVar[list[CanonicalName]] = [CanonicalName.ArrayPower]
-    frequency: ClassVar[float] = 5.0  # Hz
 
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        # per-instance state, if any (accumulators, config loaded from
-        # event_name, ...) goes here
+class PackPower(Stage):
+    stage_name = "PackPower"
+    inputs = [CanonicalName.PackVoltage, CanonicalName.PackCurrent]
+    outputs = [CanonicalName.PackPower]
+    trigger = Every(hz=5)
 
-    def run(self, input_frame: FrameView) -> Frame:
-        new_frame = Frame.from_view(input_frame)
-        power_a = input_frame.read(CanonicalName.MPPTInputVoltageA) * \
-                  input_frame.read(CanonicalName.MPPTInputCurrentA)
-        power_b = input_frame.read(CanonicalName.MPPTInputVoltageB) * \
-                  input_frame.read(CanonicalName.MPPTInputCurrentB)
-        new_frame.write(CanonicalName.ArrayPower, power_a + power_b)
-        return new_frame
+    def run(self, inputs: FrameView) -> Frame:
+        pack_voltage = inputs.read(CanonicalName.PackVoltage)
+        pack_current = inputs.read(CanonicalName.PackCurrent)
+
+        return Frame(inputs.timestamp, {CanonicalName.PackPower: pack_voltage * pack_current})
 ```
 
-- **`stage_name`** — unique within a pipeline edition; becomes the node
-  name in the dependency graph and shows up in the worker's timing, on the
-  dashboard and in its logs.
-- **`inputs`** / **`outputs`** — lists of `CanonicalName` (or plain string)
-  signal identifiers. These are what wire stages together — see
-  "How stages become a graph" below.
-- **`frequency`** — the rate, in Hertz, this stage should tick at. Stages with
-  the same frequency and no cross-rate dependency get grouped onto the same
-  scheduled `Pipeline` (see below); different frequencies always run on
-  separate schedules.
-- **`run(self, input_frame: FrameView) -> Frame`** — the actual computation.
-  `input_frame` has `.read(signal)`; build the output with
-  `Frame.from_view(input_frame)` then `.write(signal, value)` for each
-  declared output. Only write signals listed in `outputs` — anything else
-  is discarded by `Pipeline.run` when it folds the frame back into `State`.
+- **`stage_name`**: unique within a pipeline edition. It's the node name in the dependency graph, and what the
+  worker's timing, the dashboard and the logs call the stage.
+- **`inputs`** / **`outputs`**: the signals it reads and writes, which is what wires stages together (see
+  [Pipeline construction](#pipeline-construction)).
+- **`trigger`**: when it runs (see [Triggers](#triggers)).
+- **`run(self, inputs) -> Frame`**: the computation, a frame in and a frame out. Read with `inputs.read(signal)`;
+  `inputs.timestamp` is the event time of the tick. Return a `Frame` at that same timestamp with a value for
+  **every** declared output: `Frame(inputs.timestamp, {...})`, or for one built in steps, `Frame.from_view(inputs)`
+  then `frame.write(signal, value)`.
 
-`Stage.__init_subclass__` enforces the first four at **class-definition
-time** (i.e. at import), not at instantiation — forgetting one of them
-raises `TypeError` the moment the module is imported, so a broken stage
-can't accidentally reach `StageLibrary` at all.
+`Stage.__init_subclass__` checks these when the class is defined, so a stage missing one fails at import rather
+than partway through a run. A subclass inherits them, so an edition can subclass another edition's stage and
+change only what differs.
 
-### The `run()` method
+### No value: NaN
 
-`run()` should be a function of `input_frame` and the stage's own instance
-attributes (accumulators like `IntegratedPackPower.total_energy`, or
-one-time config loaded in `__init__` like `LatitudeLongitude`'s track
-bounding box). It should **not** read `Context()`, hit the database, or do
-network I/O — with one deliberate exception:
+"No value" is `math.nan`, in both directions. It's a valid float, so it flows through arithmetic and through every
+stage without special types or checks in the framework.
 
-### The ingress stages
+- **Inputs can be NaN.** Ingress gives a signal NaN on any tick whose period had no telemetry point (see
+  [Ingress](#ingress)), or the stage producing it had no value. Real telemetry has many such ticks:
+  points don't land exactly on the signal's period, and the car's logging has gaps.
+- **Deciding what NaN means is the stage's job.** For a stateless stage NaN usually just carries through
+  (`voltage * current` is NaN if either is), which is the right answer: no value this tick. A stage that
+  accumulates (an integral, a filter, a "first value" it remembers) must check with `math.isnan`, or one missing
+  value poisons everything after it. `stage/v3_0/integrated_pack_power.py` bridges short gaps and keeps its total
+  over long ones; `energy_from_integrated_power.py` waits for its first real value before remembering it.
+- **Return NaN for an output that has no value** this time (a GPS position off the track, say):
 
-`Ingress` (`stage/v3_0/ingress.py`; each edition registers its own) is not a normal computation stage — it's
-how *external* data (from InfluxDB, via `RealtimeIngressQuerier`) enters the
-pipeline as signals during a realtime run. It's special in three ways worth
-knowing if you ever touch it:
+  ```python
+  return Frame(inputs.timestamp, {CanonicalName.LatitudeFiltered: math.nan, CanonicalName.LongitudeFiltered: math.nan})
+  ```
 
-1. It overrides `frequency`, `outputs`, and `stage_name` as **properties**
-   instead of class attributes, because one `Ingress` *instance* exists per
-   frequency bin — `RealtimeIngressFactory` creates one per distinct
-   frequency among the signals no other stage produces.
-2. Its `run()` does real I/O (an InfluxDB query per tick) — the one place
-   in the stage layer where that's intentional.
-3. It enforces a **data grace period**: a signal with no data for longer
-   than the class's `data_grace_s` (1.0s in `v3_0`; `v4_0`'s subclass
-   raises it to 1000s) causes `run()` to raise, which the executor treats as an
-   ingress crash and fails the worker. Brief gaps (queries racing the data
-   landing in InfluxDB) are tolerated via `MissingDataTracker`; a signal
-   that's *actually* gone dark is not silently ignored. A poll InfluxDB
-   rejects outright (bad token, unknown bucket) raises at once.
-4. It may leave out a signal that had no data this poll
-   (`may_omit_outputs = True`). Every other stage must write all of its
-   declared outputs on every run, or the pipeline raises — otherwise
-   downstream stages would silently keep reading the previous value.
+  Returning `None` for an output, or leaving one out of the frame, is an error: both are almost always mistakes.
+- **NaN is stored.** Every output is written at every tick its stage runs, NaN included, so whoever reads the
+  database can tell "no value at this instant" (a NaN sample) from "never processed" (no sample). The data API
+  and stream send NaN as `null`, since JSON has no NaN.
+- **Infinity is an error**, in an output or in `context.emit`: it's almost always a division by zero that should
+  have been a NaN (see `stage/v3_0/efficiency.py`, which has no value while the car is stopped).
 
-`Offline_Ingress` (`stage/v3_0/offline_ingress.py`) is its replay
-counterpart (see [`USAGE.md`](USAGE.md#realtime-vs-replay-worker-runs)): a single
-instance, built by `OfflineIngressFactory`, that fetches *every* ingress
-signal over the whole event window in one go (via
-`OfflineIngressQuerier`) and outputs each as a `TimeSeries` rather than a
-single value. It runs exactly once, before the compute pipelines start, so
-it is never scheduled — its `frequency` of `0` is never used. During the
-replay, `State` samples each `TimeSeries` at the tick's timestamp, so your
-compute stages still read plain values and don't need to know which mode
-they're running in.
+A stage only skips a tick when an input has never been produced at all, which happens only at the very start of a
+run, before that input's producer has first run.
 
-You will not normally write another stage like this — ingress is generated
-automatically for whatever signals your compute stages need but no stage
-produces. You only touch `Ingress`/`Offline_Ingress` themselves if you're
-changing how telemetry enters the system (e.g. a new backing store). An
-edition needs both registered to support both realtime and replay runs.
+### Triggers
 
-## Pipeline Construction
+| Trigger | The stage runs |
+|---|---|
+| `Every(hz=5)` | On a fixed schedule: five times per second of event time. |
+| `OnUpdate(SignalA, SignalB)` | Whenever another stage writes one of those inputs, straight after that stage and at the same timestamp. `OnUpdate()` watches every input. |
+| `Once()` | A single time: the first time all its inputs have values, or at the very start if it has none. |
 
-This is performed by `pipeline/pipeline_generator.py`, and it's worth understanding even
-though you rarely call it directly:
+An `OnUpdate` stage keeps its last outputs between runs (a "last lap's energy" stays readable), where an `Every`
+stage that can't run leaves its outputs without a value. A stage reads only the *latest* value of each input:
+there is no history to read yet, so a stage that needs one (a lap's worth of samples) has to accumulate it in its
+memory.
 
-1. **Build a dependency graph** (`build_node_graph`): one node per stage,
-   one edge `producer -> consumer` per signal a stage consumes that another
-   stage in the set produces. Two stages declaring the same output is a
-   hard error (`ValueError: Signal ... is produced by multiple nodes`), as
-   are two stages with the same `stage_name` (it's the graph's node key, so
-   one would silently replace the other) and a cycle.
-2. **Find every signal nobody in the set produces** — those are the
-   *ingress signals*, the real telemetry your compute stages ultimately
-   depend on (`collect_signals_for_ingress`).
-3. **Generate ingress stages for them**, via an `IngressFactory`: for a
-   realtime run, `RealtimeIngressFactory` bins the signals by frequency
-   (from `data_tools`'s localization tables) and makes one `Ingress` stage
-   per bin; for a replay, `OfflineIngressFactory` makes a single
-   `Offline_Ingress` stage for all of them.
-4. **Split the compute stages and the ingress stages, separately, into
-   same-rate subgraphs** (`same_rate_components`): cross-rate edges are
-   removed first, then each connected component becomes one `Pipeline`,
-   running at its single shared frequency. `generate_pipelines` returns
-   the two lists (compute pipelines, ingress pipelines), which the executor
-   schedules separately.
-5. Each `Pipeline` executes its nodes in **topological order** every tick
-   (computed once at construction, not per-tick). A stage whose inputs
-   aren't in `State` yet (e.g. a fast pipeline's first tick, before a
-   slower cross-rate producer has run once) skips that tick quietly.
-   Telemetry that stops arriving is caught where it goes missing, by the
-   ingress stage's grace period (above). Separate pipelines due at the same
-   instant run in no guaranteed order.
+### Memory: what a stage remembers
 
-The upshot: **you never manually wire a pipeline together**. You write
-stages with correct `inputs`/`outputs`/`frequency`, list the stages an
-event should run when you create it in the dashboard, and the generator does the rest — figures
-out what needs to come from ingress, groups by rate, and orders execution.
+`run()` should depend only on its inputs, what `__init__` set up, and the stage's **memory**. Anything that
+changes from one run to the next is declared on the class, with its starting value:
 
-### Cross-Rate Dependencies
+```python
+from stage.memory import Memory
 
-If a 10 Hz stage depends on a signal a 2 Hz stage produces, that's a
-cross-rate edge — it's cut when building subgraphs (step 4 above), and the
-10 Hz consumer reads whatever value the 2 Hz producer last wrote into
-`State`. This is intentional: `State` always holds the *latest* value of
-every signal regardless of which pipeline last wrote it, so a fast
-consumer naturally holds a slightly-stale value between slow-producer
-ticks. If your stage design assumes otherwise (e.g. it wants to know
-*when* the slow signal last changed), that's a sign it should either share
-the slow stage's frequency or read a timestamp signal explicitly.
+class IntegratedPackPower(Stage):
+    ...
+    memory = Memory(total_energy=0.0, last_timestamp=None)
+
+    def run(self, inputs: FrameView) -> Frame:
+        ...
+        self.memory.total_energy += pack_power * dt / SECONDS_PER_HOUR
+        self.memory.last_timestamp = inputs.timestamp
+        return Frame(inputs.timestamp, {CanonicalName.IntegratedPackPower: self.memory.total_energy})
+```
+
+This is what lets a worker be stopped (or die) and another carry on from where it was: every ten seconds the
+worker saves each stage's memory in the event's checkpoint, and a resumed worker gets it back. So:
+
+- **Memory is the only place for changing state.** Setting `self.anything` inside `run()` raises, because a
+  resumed worker would silently start without it. Set configuration (lookup tables, track bounds) in `__init__`;
+  it's rebuilt every time.
+- **Values must be plain**: numbers, strings, booleans, `None`, datetimes, and lists or dicts of those. Assigning
+  to a field that wasn't declared raises.
+- **Changing a stage's fields invalidates the event's checkpoint.** A worker refuses to resume with different
+  stages or memory fields, and says to reprocess the event.
+
+### Context: logging and debugging
+
+Every stage has `self.context` (`stage/context.py`). A stage that overrides `__init__` takes it and passes it on:
+
+```python
+def __init__(self, context: StageContext | None = None):
+    super().__init__(context)
+    track = load_track(self.context.event_name)
+```
+
+| | |
+|---|---|
+| `context.event_name`, `event_start`, `event_end` | The event being processed (`None` in a bare unit test). |
+| `context.now` | The event time of the current `run()`. |
+| `context.live` | Whether the worker has caught up with the wall clock, rather than working through older telemetry. |
+| `context.log` | A logger for the stage, stamped with the event time. It's stored with the run (the `run_log` table, along with the rest of the worker's log) and shown in the worker's drawer on the dashboard, where it outlives the container; INFO and above also go to the worker's output. DEBUG is yours: it's shown with the console's DBG toggle. Logging doesn't affect the worker's health badge; see `health()` below. |
+| `context.emit(name, value)` | Records a number alongside the stage's outputs: an intermediate value, a residual, which branch was taken. It's stored as a signal named `<stage>.<name>` (source `debug`), so it can be queried, plotted and streamed like any other, but no stage can read it. |
+
+### Health
+
+A stage reports what's wrong *right now* by overriding `health()`, which returns `HealthIssue(subject, problem,
+since)`s (`stage/stage.py`). The worker asks every stage between ticks, about once a second, and the dashboard
+shows the issues on the worker's health badge while it runs: "PackVoltage: no data", "No data (9)" for several
+with the same problem, with the list a click away. An issue is there for as long as the stage returns it and gone
+once it doesn't, which is the difference from a warning in the log: a log line records that something happened,
+and stays after it stops mattering.
+
+```python
+def health(self):
+    if self.memory.saturated_since is not None:
+        return [HealthIssue("MotorCurrent", "Saturated", self.memory.saturated_since)]
+    return []
+```
+
+Work it out from `memory`, so a resumed worker knows it too, and keep it cheap. Keep `problem` short and shared
+between issues of the same kind, so they group. Something bad enough that the outputs can't be trusted isn't a
+health issue: raise, and the run stops (below).
+
+### When a stage fails
+
+A stage whose `run()` raises, or returns something other than a `Frame` of its declared outputs at its inputs'
+timestamp (one missing, `None`, infinity, a different timestamp), **stops the run**. An unhandled error is a bug, and carrying on past it would store data nobody has
+checked; a failed run is the prompt for a developer to look. The worker fails with `Stage <name> failed at <event
+time>: <error>`, the traceback goes to its log and to the run's log on the dashboard, and everything up to the
+failing tick is written.
+
+The event's last checkpoint (from at most ten seconds before) stays, so once the stage is fixed, relaunching
+resumes from there; if the fix changed the stage's `memory` fields, reprocess instead. A stage that expects some
+inputs to be bad should handle them in `run()` and return NaN, so the decision is in the code where it can be
+read.
+
+### Ingress
+
+`Ingress` (`stage/v3_0/ingress.py`; each edition registers its own) is a `Source`: a stage with no inputs that
+brings values in from outside, and the only kind that does I/O. You don't list it for an event; the pipeline
+generator makes one per signal frequency for whatever signals no stage produces, which is why its name, outputs
+and trigger are given to each instance rather than declared on the class.
+
+- Each tick takes every signal's **latest point from the period just ended** (for a 10 Hz signal, the previous
+  0.1 s) and gives it the tick's timestamp.
+- All of an event's ingress stages read through one `TelemetryReader` (`db/telemetrydb/reader.py`), which asks
+  InfluxDB for "everything since the last fetch": ten minutes per query while catching up, only what has just
+  arrived when live. A query that fails is retried (for up to five minutes) rather than counted as missing data;
+  one InfluxDB rejects outright (a bad token) fails at once.
+- A live worker runs `live_delay_s` (1 s) behind the wall clock, so points have reached InfluxDB before their
+  period is read. A point that arrives later than that is missed.
+- **Missing data.** A signal with no point in a period is NaN for that tick. Ingress doesn't hold the previous
+  value or interpolate; the stages decide (see [No value](#no-value-nan)). A gap longer than `report_gap_s` (10 s)
+  is a "No data" [health issue](#health) until data comes back, and is logged when it starts and ends (signals
+  whose gaps start or end together on one line): as a warning when live, where it means the telemetry source has
+  stopped delivering, and otherwise as info. Missing data never fails the worker; InfluxDB
+  being unreachable does, after the retries above.
+
+## Pipeline construction
+
+`PipelinePlan.for_event` in `pipeline/pipeline_generator.py` does this; you never wire a pipeline by hand.
+
+1. **Find every signal no stage produces** and make the ingress stages for them, binned by frequency (from
+   `data_tools`'s localization tables for the event's date).
+2. **Build the dependency graph**: one node per stage, an edge from each signal's producer to each consumer. Two
+   stages producing the same signal, two with the same name, and a cycle are all errors.
+3. **Group the scheduled (`Every`) stages by rate**: stages of one rate that depend on each other share a
+   `Pipeline`, ingress and compute stages separately. They're named by rate: `Ingress 10 Hz`, `5 Hz`, `5 Hz #2`.
+4. **Attach triggered stages** (`OnUpdate`, and `Once` with inputs) to every pipeline whose stages can set them
+   off. One that nothing scheduled could ever trigger is an error. `Once` stages with no inputs run a single time
+   before anything is scheduled.
+5. Each pipeline runs its stages in **dependency order**, and pipelines due at the same instant run ingress first,
+   then producers before the stages that read them. It's all on one thread, so a run is deterministic: the same
+   telemetry always gives the same samples.
+
+This runs in the **worker**, on the worker's code, since that may be newer than the server's (a git ref). A set of
+stages that doesn't make a valid graph fails the run before it touches the event, saying why.
+
+### Cross-rate dependencies
+
+If a 10 Hz stage reads a signal a 2 Hz stage produces, it reads whatever the 2 Hz stage last wrote: `State` holds
+the latest value of every signal, so the fast stage sees each slow value five times. If a stage should run only
+when the slow signal changes, give it `trigger = OnUpdate(TheSlowSignal)` instead of a rate.
+
+## How a run moves through time
+
+There is one way of running (`pipeline/scheduler.py`, `pipeline/executor.py`). Ticks are laid out on a fixed grid
+from the event's start. Those already in the past run back to back, hundreds of times faster than realtime; once
+the next tick is in the future the worker waits for it, and the run is live. So a past event, a live one, and a
+worker started late or resumed after a failure are the same thing at different distances from the wall clock, and
+produce the same samples.
+
+A run ends at the event's end; an event with no end runs until stopped. Every ten seconds, and when it stops, the
+worker writes a **checkpoint** (how far it got, every signal's value, each stage's memory) in the same
+transaction as the samples it covers. The next run of the event resumes from it unless launched with
+**reprocess**, which starts from the event's beginning and replaces its samples as it goes. Nothing restarts a
+failed worker automatically: look at why it failed, then launch it again.
 
 ## Pipeline Editions and `stage_registry.toml`
 
@@ -173,7 +241,7 @@ A **pipeline edition** (`v3_0`, `v4_0`, ...) is a complete set of stage
 implementations for one era of the car's telemetry. When the telemetry changes
 enough that old stage logic would misread new data (or the reverse), cut a new
 edition rather than branching inside a stage. An event keeps its
-`pipeline_edition`, so replaying `FSGP_2024_Day_1` always runs `v3_0`'s stages,
+`pipeline_edition`, so reprocessing `FSGP_2024_Day_1` always runs `v3_0`'s stages,
 however many editions come after.
 
 `stage/stage_registry.toml` is the map from `(edition, stage_name)` to the
@@ -190,10 +258,6 @@ class = "Array"
 [v3_0.Ingress]
 module = "stage.v3_0.ingress"
 class = "Ingress"
-
-[v3_0.Offline_Ingress]
-module = "stage.v3_0.offline_ingress"
-class = "OfflineIngress"
 ```
 
 `StageLibrary(pipeline_edition)` (`stage/stage_library.py`) reads this file
@@ -217,17 +281,17 @@ the file; either:
 - **Reuse it as is**, with `from` in place of `module`/`class`. The edition
   then runs exactly that edition's class:
   ```toml
-  [v4_0.Offline_Ingress]
+  [v4_0.Efficiency]
   from = "v3_0"
   ```
 - **Subclass it** when only a little changes, and override just that. A
-  stage inherits `stage_name`, `inputs`, `outputs`, and `frequency` from
-  its parent. `stage/v4_0/ingress.py` is the example:
+  stage inherits `stage_name`, `inputs`, `outputs`, `trigger` and `memory` from
+  its parent:
   ```python
-  from stage.v3_0 import ingress
+  from stage.v3_0 import pack_power
 
-  class Ingress(ingress.Ingress):
-      data_grace_s: ClassVar[float] = 1000.0
+  class PackPower(pack_power.PackPower):
+      trigger = Every(hz=10)
   ```
 
 Either way the stage's code, and its imports, come from the other edition,
@@ -240,9 +304,9 @@ suit both editions, give the new edition its own copy.
 1. **Write the class** in `stage/<edition>/your_stage.py`, following the
    contract above. Look at an existing stage of similar shape first —
    `stage/v3_0/array.py` for a stateless one, `stage/v3_0/
-   integrated_pack_power.py` for one that accumulates state across ticks,
-   `stage/v3_0/latitude_longitude.py` for one that loads per-event config
-   in `__init__`.
+   integrated_pack_power.py` for one that remembers things between runs
+   (`memory`), `stage/v3_0/latitude_longitude.py` for one that loads
+   per-event config in `__init__` and sometimes has no value to give.
 2. **Register it** in `stage_registry.toml` under the right edition:
    ```toml
    [v3_0.YourStage]
@@ -268,8 +332,8 @@ suit both editions, give the new edition its own copy.
 5. **Write tests** under `tests/<edition>/test_your_stage.py`, following
    the existing pattern: a `conftest.py` fixture constructing the stage,
    then `stage.run(make_frame_view({...}))` assertions. These are pure
-   unit tests — no database, no pipeline machinery, just `FrameView` in,
-   `Frame` out. See `tests/v3_0/test_array.py` for the shape.
+   unit tests — no database, no pipeline machinery, just a `FrameView` in
+   and a `Frame` out (read it with `.read(signal)`). See `tests/v3_0/test_array.py` for the shape.
 6. **Run the checks**: `uv run ruff check .`, `uv run mypy .`,
    `uv run pytest`. See the [README](../README.md#development) for the
    full command set.
@@ -277,9 +341,11 @@ suit both editions, give the new edition its own copy.
    that changes to `outputs` also change what ingress needs to supply if
    nothing else produces the old output's downstream consumers — the
    generator handles this automatically, but run the worker locally with
-   `--serverless` and check the startup log line (`Executor got N compute
-   pipeline(s) and M ingress pipeline(s): [...]`) if a pipeline's shape
-   looks unexpected.
+   `--serverless` and check the startup log line (`Executor got N
+   pipeline(s): {...}`, which lists each pipeline's stages in order) if a
+   pipeline's shape looks unexpected. Changing a stage's inputs, outputs or
+   memory also means the events that ran it must be reprocessed: their
+   checkpoints no longer fit.
 
 ## Adding A Pipeline Edition
 
@@ -289,7 +355,7 @@ the third, is `v3`), and the minor a revision of its telemetry. Brightside's
 
 1. Put its stages in `stage/v6_7/`.
 2. Register them under `[v6_7]` in `stage/stage_registry.toml`, including
-   `Ingress` and `Offline_Ingress`. Stages that don't change can
+   `Ingress`. Stages that don't change can
    [come from an earlier edition](#reusing-a-stage-from-another-edition).
 3. Add a `v6_7` extra to `[project.optional-dependencies]` in
    `pyproject.toml` with what its stages need, and add it to the

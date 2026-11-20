@@ -8,6 +8,7 @@ epoch MICROseconds so that a resumed stream never re-delivers a sample whose
 sub-millisecond fraction was truncated away.
 """
 import logging
+import math
 import time
 from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
@@ -117,6 +118,11 @@ def list_signals(db: Session, event_name: str, *, with_data: bool = False) -> li
     return list(db.scalars(stmt.order_by(Signal.name)))
 
 
+def _json_value(value: Optional[float]) -> Optional[float]:
+    """ A sample's value for JSON, which has no NaN: a NaN sample (the signal had no value then) is null. """
+    return None if value is None or math.isnan(value) else value
+
+
 def _epoch_ms(ts: datetime) -> int:
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
@@ -170,7 +176,7 @@ def query_samples(
     rows.reverse()
 
     timestamps = [_epoch_ms(ts) for ts, _ in rows]
-    values = [value for _, value in rows]
+    values = [_json_value(value) for _, value in rows]
 
     return timestamps, values, truncated
 
@@ -250,7 +256,7 @@ def stream_batches(
             for ts, value, signal_id in rows:
                 series = payload[ids_to_names[signal_id]]
                 series["timestamps"].append(_epoch_ms(ts))
-                series["values"].append(value)
+                series["values"].append(_json_value(value))
 
             cursor_us = max(_epoch_us(ts) for ts, _, _ in rows)
             last_emit_monotonic = time.monotonic()

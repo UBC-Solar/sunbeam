@@ -2,7 +2,7 @@ import functools
 import logging
 import uuid
 
-import anyio
+import anyio.to_thread
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
@@ -12,7 +12,9 @@ from sqlalchemy.orm import Session
 from db.sunbeamdb.models import TERMINAL_WORKER_STATUSES, WorkerRun
 from server.deps import get_db
 from server.schemas import (
+    HealthIssue,
     LaunchWorkerRequest,
+    RunLogRead,
     WorkerCompleteRequest,
     WorkerHeartbeatRequest,
     WorkerMetricsRead,
@@ -21,6 +23,7 @@ from server.schemas import (
     WorkerRegisterRequest,
     WorkerRunRead,
 )
+from server.services.metrics_cache import MetricsCache
 from server.services.worker_service import WorkerService
 
 logger = logging.getLogger("sunbeam.server")
@@ -49,7 +52,14 @@ def list_workers(
     if limit is not None:
         stmt = stmt.limit(limit)
 
-    return db.scalars(stmt).all()
+    workers = []
+    for worker in db.scalars(stmt):
+        read = WorkerRunRead.model_validate(worker)
+        metrics = MetricsCache.get(worker.id) if worker.status not in TERMINAL_WORKER_STATUSES else None
+        if metrics is not None:
+            read.health = [HealthIssue(**issue) for issue in metrics.get("health", [])]
+        workers.append(read)
+    return workers
 
 
 @router.post("/launch", response_model=WorkerRunRead)
@@ -153,8 +163,9 @@ def complete_worker(
     service: WorkerService = Depends(get_worker_service),
 ):
     """
-    Sent by the worker once its writes have finished, so `completed` means the data is there. An unsuccessful run is
-    `cancelled` if a stop was requested (how every realtime run ends), otherwise `failed` with `message` as the reason.
+    Sent by the worker once its writes have finished, so `completed` means the event is processed to its end. An
+    unsuccessful run is `cancelled` if a stop was requested (how a run of an event with no end ends), otherwise
+    `failed` with `message` as the reason. Either way the event's checkpoint says where the next run resumes.
     A run the watchdog already resolved keeps its status.
     """
     return service.complete(db, worker_id=worker_id, success=payload.success, message=payload.message)
@@ -168,8 +179,8 @@ def report_metrics(
     service: WorkerService = Depends(get_worker_service),
 ):
     """
-    Timing and writer-queue snapshot, sent every 0.5 s by a replay and every 5 s by a realtime worker (1 s in a
-    terminal). 404 once the run is terminal, which a worker's last report can race harmlessly.
+    Timing, writer-queue and progress snapshot, sent about every second. 404 once the run is terminal, which a
+    worker's last report can race harmlessly.
     """
     service.record_metrics(db, worker_id=worker_id, payload=payload.model_dump())
 
@@ -181,9 +192,27 @@ def get_metrics(
 ):
     """
     The latest snapshot, held in memory until the run completes or the server restarts; 404 if there's none.
-    `replay` is only reported by replays: `speed` is how many times faster than realtime it's running.
+    `progress` says how far through the event the worker is, and whether it's `live` or still catching up (`speed` is
+    how many times faster than realtime).
     """
     return service.get_metrics(worker_id)
+
+
+@router.get("/{worker_id}/run-log", response_model=list[RunLogRead])
+def get_run_log(
+    worker_id: uuid.UUID,
+    limit: int = Query(default=500, ge=1, le=5000),
+    after: int | None = Query(default=None, description="Only entries after this id, for following a live run."),
+    db: Session = Depends(get_db),
+    service: WorkerService = Depends(get_worker_service),
+):
+    """
+    The worker's log, oldest first: everything it logged, DEBUG included, except its periodic timing lines (which
+    are in `/metrics`), each stage's entries with the stage and the event time it was at. Stored in the database,
+    so unlike `/logs` (the container's raw output) it's there for external workers and after the container is
+    gone. Without `after`, the newest `limit` entries; with it, the first `limit` after that id.
+    """
+    return service.get_run_log(db, worker_id, limit=limit, after=after)
 
 
 @router.get("/{worker_id}/logs")
@@ -194,7 +223,8 @@ def get_logs(
     service: WorkerService = Depends(get_worker_service),
 ):
     """
-    The container's last `tail` log lines. 404 if the run has no container (external, or failed before launching).
+    The container's last `tail` log lines (what was saved of them, once an old container has been removed). 404 if
+    the run never had a container (external, or failed before launching).
     """
     return {"lines": service.get_logs(db, worker_id, tail=tail)}
 

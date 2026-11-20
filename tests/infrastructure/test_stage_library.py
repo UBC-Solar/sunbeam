@@ -3,7 +3,6 @@ import pytest
 import stage.stage_library as stage_library
 from stage.stage_library import StageLibrary
 from stage.v3_0.ingress import Ingress as V3Ingress
-from stage.v3_0.offline_ingress import OfflineIngress as V3OfflineIngress
 from stage.v3_0.pack_power import PackPower as V3PackPower
 
 
@@ -15,14 +14,8 @@ PACK_POWER = {"module": "stage.v3_0.pack_power", "class": "PackPower"}
 
 
 class TestRegistry:
-    def test_v4_0_reuses_v3_0_offline_ingress(self):
-        assert StageLibrary("v4_0").get_stage_by_name("Offline_Ingress") is V3OfflineIngress
-
-    def test_v4_0_ingress_extends_v3_0_with_a_longer_grace(self):
-        ingress = StageLibrary("v4_0").get_stage_by_name("Ingress")
-
-        assert issubclass(ingress, V3Ingress)
-        assert (V3Ingress.data_grace_s, ingress.data_grace_s) == (1.0, 1000.0)
+    def test_v4_0_uses_v3_0s_ingress(self):
+        assert StageLibrary("v4_0").get_stage_by_name("Ingress") is V3Ingress
 
     def test_every_stage_in_every_edition_resolves(self):
         for edition in StageLibrary().pipeline_editions:

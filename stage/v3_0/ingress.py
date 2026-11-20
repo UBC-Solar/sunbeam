@@ -1,114 +1,89 @@
-from db.telemetrydb.realtime_ingress import RealtimeIngressQuerier, TimeProvider
-from data_tools.localization import InfluxDBLanguageLocalization
+import math
+from collections.abc import Sequence
+from datetime import timedelta
+from typing import ClassVar
+
+from data_tools.localization import CanonicalName
+
+from db.telemetrydb.reader import TelemetryReader
+from stage.context import StageContext
+from stage.memory import Memory
+from stage.stage import HealthIssue, Source
+from stage.trigger import Every
 from state.frame import Frame, FrameView
-from datetime import timezone
-from typing import ClassVar, Optional
-from collections.abc import Callable
-from stage.stage import Stage
-import time
 
 
-class MissingDataTracker:
+class Ingress(Source):
     """
-    Tracks, per signal, how long the telemetry source has been returning no
-    data. Brief gaps are normal (queries race the data landing in InfluxDB);
-    a signal missing continuously for longer than the grace period is not.
+    Brings a group of same-rate telemetry signals in from InfluxDB. Each tick takes every signal's latest point from
+    the period just ended (for 10 Hz, the previous 0.1 s) and gives it the tick's timestamp.
+
+    A signal with no point in that period is NaN for that tick. Ingress doesn't hold values or guess: the stages
+    reading a signal decide what a missing value means for them (see docs/STAGES.md).
     """
+    # A signal without data for longer than this is a health issue (see health) and is logged, once per gap.
+    # Shorter gaps are normal: points don't arrive exactly on the signal's period.
+    report_gap_s: ClassVar[float] = 10.0
 
-    def __init__(self, grace_s: float = 1.0, monotonic: Callable[[], float] = time.monotonic):
-        self._grace_s = grace_s
-        self._monotonic = monotonic
-        self._missing_since: dict[str, float] = {}
+    # How far behind the wall clock a live worker runs, to let points reach InfluxDB before their period is read
+    live_delay_s: ClassVar[float] = 1.0
 
-    def observe(self, signal: str, has_data: bool) -> None:
-        if has_data:
-            self._missing_since.pop(signal, None)
-        else:
-            self._missing_since.setdefault(signal, self._monotonic())
-
-    def overdue(self) -> list[str]:
-        now = self._monotonic()
-        return sorted(
-            signal
-            for signal, since in self._missing_since.items()
-            if now - since > self._grace_s
-        )
-
-
-class Ingress(Stage):
-    inputs: ClassVar[list[str]] = []
-    may_omit_outputs: ClassVar[bool] = True
-    # How long a signal may go without data before the worker fails; an edition's subclass can change it
-    data_grace_s: ClassVar[float] = 1.0
+    # Per signal without data: when its gap started, and whether the gap has been reported yet. Kept in memory so
+    # a resumed worker reports a gap that began before it started.
+    memory = Memory(missing_since={}, reported=[])
 
     def __init__(
-        self,
-        output_signals: list[str],
-        frequency: float,
-        time_provider: TimeProvider,
-        bucket: Optional[str] = None,
-        organization: Optional[str] = None,
-        token: Optional[str] = None,
-        url: Optional[str] = None,
-        ingress_client: Optional[RealtimeIngressQuerier] = None,
-        data_grace_s: Optional[float] = None,
+            self,
+            context: StageContext | None = None,
+            *,
+            output_signals: Sequence[CanonicalName],
+            frequency: float,
+            reader: TelemetryReader,
     ) -> None:
-        super().__init__()
-        self._output_signals = output_signals
-        self._frequency = frequency
-        self._tracker = MissingDataTracker(grace_s=self.data_grace_s if data_grace_s is None else data_grace_s)
+        super().__init__(context, name=f"Ingress_{frequency:g}Hz", outputs=output_signals, trigger=Every(hz=frequency))
+        self._reader = reader
+        self._period = timedelta(seconds=1.0 / frequency)
+        self._report_gap = timedelta(seconds=self.report_gap_s)
 
-        self._localized_output_signals = []
-        self._localized_signal_to_signal = {}
-        for signal in self._output_signals:
-            field, _, _, _ = InfluxDBLanguageLocalization.localize(signal, time_provider.now(timezone.utc).date())
-            self._localized_output_signals.append(field)
-            self._localized_signal_to_signal[field] = signal
+    def health(self) -> list[HealthIssue]:
+        """ A signal that has gone without data for longer than report_gap_s, until it has data again. """
+        return [HealthIssue(str(signal), "No data", self.memory.missing_since.get(signal)) for signal in self.memory.reported]
 
-        self._ingress = ingress_client or RealtimeIngressQuerier(
-            fields=self._localized_output_signals,
-            time_provider=time_provider,
-            bucket=bucket,
-            organization=organization,
-            url=url,
-            token=token
-        )
+    def run(self, inputs: FrameView) -> Frame:
+        now = inputs.timestamp
+        values = self._reader.latest(self.outputs, now - self._period, now)
 
-    # The Stage contract declares these as class attributes; ingress is the
-    # one stage whose identity is per-instance (frequency bin), hence the
-    # property overrides.
-    @property
-    def frequency(self) -> float:  # type: ignore[override]
-        return self._frequency
+        missing_since = self.memory.missing_since
+        reported = self.memory.reported
+        outputs: dict[CanonicalName, float] = {}
 
-    @property
-    def outputs(self) -> list[str]:  # type: ignore[override]
-        return self._output_signals
+        # Signals whose gap was reported, and has ended, by its length in whole seconds; signals whose gap has just
+        # become long enough to report, by when it began. Logged a line each, rather than a line per signal.
+        recovered: dict[int, list[str]] = {}
+        newly_missing: dict[str, list[str]] = {}
 
-    @property
-    def stage_name(self):  # type: ignore[override]
-        return f"Ingress_{self._frequency}Hz"
-
-    def run(self, input_frame: FrameView) -> Frame:
-        new_frame = Frame.from_view(input_frame)
-
-        values = self._ingress.get_last_values()
-
-        for field, data in values.items():
-            signal = self._localized_signal_to_signal[field]
-            value = None if data is None else data.get("value")
-
-            self._tracker.observe(signal, has_data=value is not None)
-
+        for signal in self.outputs:
+            value = values[signal]
             if value is not None:
-                new_frame.write(signal, value)
+                outputs[signal] = value
+                since = missing_since.pop(signal, None)
+                if signal in reported:
+                    reported.remove(signal)
+                    recovered.setdefault(round((now - self._period - since).total_seconds()), []).append(signal)
+                continue
 
-        overdue = self._tracker.overdue()
-        if overdue:
-            raise RuntimeError(
-                f"{self.stage_name}: no data for signal(s) {overdue} for "
-                f"longer than the grace period. Telemetry source is not "
-                f"delivering."
-            )
+            outputs[signal] = math.nan
+            since = missing_since.setdefault(signal, now - self._period)
+            if signal not in reported and now - since > self._report_gap:
+                reported.append(signal)
+                newly_missing.setdefault(f"{since:%H:%M:%S.%f}"[:-3], []).append(signal)
 
-        return new_frame
+        for seconds, signals in recovered.items():
+            self.context.log.info("Data again for %s, after %d s without.", ", ".join(signals), seconds)
+
+        # Live, it's the telemetry source that has stopped delivering, which someone should look at
+        log = self.context.log.warning if self.context.live else self.context.log.info
+        for since_text, signals in newly_missing.items():
+            log("No data for %s since %s.", ", ".join(signals), since_text)
+
+        return Frame(now, outputs)

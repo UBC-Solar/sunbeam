@@ -5,7 +5,7 @@ import pytest
 
 pytest.importorskip("docker")
 
-from db.sunbeamdb.models import WorkerKind, WorkerRun, WorkerStatus
+from db.sunbeamdb.models import EventCheckpoint, WorkerKind, WorkerRun, WorkerStatus
 from server.services.metrics_cache import MetricsCache
 from server.services.watchdog_service import WatchdogService
 from tests.infrastructure.conftest import naive_utcnow
@@ -199,6 +199,68 @@ class TestContainerGone:
         assert "exit code 137" in worker.status_message
 
 
+def claim_event(session_factory, event_id, worker_id) -> None:
+    """ The event as its worker leaves it while writing: claimed, by that run. """
+    with session_factory() as session:
+        session.add(EventCheckpoint(
+            event_id=event_id, owner="writer", owner_seen_at=naive_utcnow(), worker_run_id=worker_id,
+        ))
+        session.commit()
+
+
+def event_owner(session_factory, event_id):
+    with session_factory() as session:
+        return session.get(EventCheckpoint, event_id).owner
+
+
+class TestEventRelease:
+    """ A worker whose container is known to be gone can't write any more, so its event can be launched at once. """
+
+    def test_an_exited_containers_event_is_released(
+        self, watchdog, fake_docker, make_worker, session_factory, seeded_event
+    ):
+        container = add_container(fake_docker, status="exited", exit_code=137)
+        worker_id = make_worker(container_id=container.id)
+        claim_event(session_factory, seeded_event.event_id, worker_id)
+
+        watchdog._sweep()
+
+        assert event_owner(session_factory, seeded_event.event_id) is None
+
+    def test_a_killed_silent_workers_event_is_released(
+        self, watchdog, fake_docker, make_worker, session_factory, seeded_event
+    ):
+        container = add_container(fake_docker, status="running")
+        worker_id = make_worker(container_id=container.id, heartbeat_age_s=60)
+        claim_event(session_factory, seeded_event.event_id, worker_id)
+
+        watchdog._sweep()
+
+        assert event_owner(session_factory, seeded_event.event_id) is None
+
+    def test_an_external_workers_event_waits_for_its_claim_to_lapse(
+        self, watchdog, make_worker, session_factory, seeded_event
+    ):
+        """ Silent isn't dead, and there's no container to kill: it might still be writing. """
+        worker_id = make_worker(kind=WorkerKind.EXTERNAL, heartbeat_age_s=60)
+        claim_event(session_factory, seeded_event.event_id, worker_id)
+
+        watchdog._sweep()
+
+        assert event_owner(session_factory, seeded_event.event_id) == "writer"
+
+    def test_another_runs_claim_is_left_alone(
+        self, watchdog, fake_docker, make_worker, session_factory, seeded_event
+    ):
+        container = add_container(fake_docker, status="exited", exit_code=1)
+        make_worker(container_id=container.id)
+        claim_event(session_factory, seeded_event.event_id, uuid.uuid4())
+
+        watchdog._sweep()
+
+        assert event_owner(session_factory, seeded_event.event_id) == "writer"
+
+
 class TestStopGrace:
     def test_worker_ignoring_stop_request_is_killed(
         self, watchdog, fake_docker, make_worker, get_worker
@@ -248,6 +310,8 @@ class TestHeartbeatTimeout:
         worker = get_worker(worker_id)
         assert worker.status == WorkerStatus.LOST
         assert "stopped heartbeating" in worker.status_message
+        # Silent isn't dead: it mustn't keep writing once the event can be launched again
+        assert container.killed
 
     def test_silence_while_the_server_was_down_doesnt_count(
         self, fake_docker, session_factory, make_worker, get_worker
@@ -386,3 +450,37 @@ class TestResolveSideEffects:
 
         # Terminal workers are excluded from the sweep entirely.
         assert get_worker(worker_id).status == WorkerStatus.COMPLETED
+
+
+class TestOldContainers:
+    def finish(self, session_factory, worker_id, age: timedelta):
+        with session_factory() as session:
+            worker = session.get(WorkerRun, worker_id)
+            worker.status = WorkerStatus.COMPLETED
+            worker.stopped_at = naive_utcnow() - age
+            session.commit()
+
+    def test_a_long_finished_runs_container_is_removed_keeping_its_logs(
+        self, watchdog, fake_docker, session_factory, make_worker, get_worker
+    ):
+        old, recent = add_container(fake_docker, status="exited"), add_container(fake_docker, status="exited")
+        old_id = make_worker(container_id=old.id)
+        self.finish(session_factory, old_id, timedelta(days=8))
+        recent_id = make_worker(container_id=recent.id)
+        self.finish(session_factory, recent_id, timedelta(days=1))
+
+        watchdog._sweep()
+
+        assert getattr(old, "removed", False) and not getattr(recent, "removed", False)
+        assert get_worker(old_id).log_tail == "line-1\nline-2"
+        assert get_worker(recent_id).log_tail is None
+
+    def test_a_container_already_gone_is_not_looked_for_again(
+        self, watchdog, session_factory, make_worker, get_worker
+    ):
+        worker_id = make_worker(container_id="gone")
+        self.finish(session_factory, worker_id, timedelta(days=8))
+
+        watchdog._sweep()
+
+        assert get_worker(worker_id).log_tail == ""

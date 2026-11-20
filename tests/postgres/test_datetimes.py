@@ -106,17 +106,19 @@ class TestWatchdogWithAwareClock:
             status=WorkerStatus.REQUESTED,
             created_at=datetime.now(timezone.utc) - timedelta(seconds=120),
         )
+        watchdog = WatchdogService(
+            docker_client=FakeDockerClient(),
+            session_factory=pg_session_factory,
+            startup_grace_s=60.0,
+        )
+        watchdog._sweep()
+
+        # Only once the first is lost: an event has one active run at a time
         fresh = make_worker(
             pg_session_factory,
             pg_seeded_event,
             status=WorkerStatus.REQUESTED,
             created_at=datetime.now(timezone.utc),
-        )
-
-        watchdog = WatchdogService(
-            docker_client=FakeDockerClient(),
-            session_factory=pg_session_factory,
-            startup_grace_s=60.0,
         )
         watchdog._sweep()
 

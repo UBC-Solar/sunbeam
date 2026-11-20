@@ -24,9 +24,8 @@ def add_samples(session: Session, seeded_event, n: int, start: int = 0) -> None:
     session.commit()
 
 
-def set_status(session: Session, event: Event, status: EventStatus) -> None:
-    event.status = status
-    session.commit()
+ONGOING = (EventStatus.ONGOING, None)
+PROCESSED = (EventStatus.PROCESSED, datetime(2026, 7, 1, 13))
 
 
 def test_an_event_being_written_is_recounted_at_most_every_interval(engine, seeded_event):
@@ -35,16 +34,15 @@ def test_an_event_being_written_is_recounted_at_most_every_interval(engine, seed
 
     with Session(engine) as session:
         event = session.get(Event, seeded_event.event_id)
-        set_status(session, event, EventStatus.ONGOING)
         add_samples(session, seeded_event, 2)
-        assert counts.count(session, event) == 2
+        assert counts.count(session, event, ONGOING) == 2
 
         add_samples(session, seeded_event, 3, start=2)
         clock.now = REFRESH_INTERVAL_S - 0.1
-        assert counts.count(session, event) == 2
+        assert counts.count(session, event, ONGOING) == 2
 
         clock.now = REFRESH_INTERVAL_S
-        assert counts.count(session, event) == 5
+        assert counts.count(session, event, ONGOING) == 5
 
 
 def test_a_finished_event_is_not_recounted_until_its_status_changes(engine, seeded_event):
@@ -53,15 +51,13 @@ def test_a_finished_event_is_not_recounted_until_its_status_changes(engine, seed
 
     with Session(engine) as session:
         event = session.get(Event, seeded_event.event_id)
-        set_status(session, event, EventStatus.ONGOING)
         add_samples(session, seeded_event, 2)
-        assert counts.count(session, event) == 2
+        assert counts.count(session, event, ONGOING) == 2
 
         # The run's last writes land and it finishes before the next refresh: the status change forces a recount
         add_samples(session, seeded_event, 1, start=2)
-        set_status(session, event, EventStatus.PROCESSED)
-        assert counts.count(session, event) == 3
+        assert counts.count(session, event, PROCESSED) == 3
 
         add_samples(session, seeded_event, 1, start=3)
         clock.now = 1000.0
-        assert counts.count(session, event) == 3
+        assert counts.count(session, event, PROCESSED) == 3

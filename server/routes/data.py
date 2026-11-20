@@ -52,7 +52,9 @@ def query_signal_data(
     Datetimes must have a time zone. Mixing `last_seconds` with `start`/`end`, or `start >= end`, is 422. An open side
     of the window is reported as the event's own start (or end, or now for a live event).
 
-    Timestamps are epoch milliseconds. More than `limit` samples returns the most recent `limit` with
+    Timestamps are epoch milliseconds. A `null` value is an instant where the signal had no value (stored as NaN:
+    no telemetry point in that period, or its stage had nothing to give); an instant with no entry wasn't
+    processed. More than `limit` samples returns the most recent `limit` with
     `truncated: true`. To get everything, pass `limit=0` for the whole window in one response (which can be large),
     or page backwards by passing the earliest timestamp as the next `end` (what data_tools'
     `SunbeamClient.get_time_series` does).
@@ -114,7 +116,7 @@ def stream_signal_data(
     : keepalive
     ```
 
-    `meta` comes first, once. Each poll that finds new rows sends a `data` message with every subscribed signal
+    `meta` comes first, once. A `null` value is an instant without a value (NaN), as in the query endpoint. Each poll that finds new rows sends a `data` message with every subscribed signal
     (empty arrays if it had nothing new) and `id:`, the newest row's time in epoch microseconds. Keepalive comments
     fill quiet stretches. An unknown event or signal is a 404 before the stream opens.
 

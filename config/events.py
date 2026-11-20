@@ -31,7 +31,7 @@ class EventConfig:
         )
 
     def is_past(self) -> bool:
-        """ True if the event has ended, so a worker replays it rather than running it live. """
+        """ True if the event has ended, so a worker has nothing to follow live once it has caught up. """
         return is_past(self.ends_at)
 
 

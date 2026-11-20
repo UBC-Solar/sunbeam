@@ -10,7 +10,8 @@ import {
 import {formatClock, formatDuration} from "../time";
 import {ConfirmButton} from "./ConfirmButton";
 import {StatusBadge} from "./StatusBadge";
-import {LogTerminal} from "./LogTerminal";
+import {WorkerLog} from "./LogTerminal";
+import {HealthBadge, HealthIssueList} from "./HealthBadge";
 import {TimingConsole} from "./TimingConsole";
 
 type WorkerDetailProps = {
@@ -28,7 +29,6 @@ export function WorkerDetail({worker, events, onClose, onStop}: WorkerDetailProp
   const [metrics, setMetrics] = useState<WorkerMetrics | null>(null);
   const [metricsError, setMetricsError] = useState<string | null>(null);
 
-
   useEffect(() => {
     if (!isActive) {
       setMetrics(null);
@@ -36,11 +36,14 @@ export function WorkerDetail({worker, events, onClose, onStop}: WorkerDetailProp
     }
 
     let cancelled = false;
+    let polling = false;
     let timeout: ReturnType<typeof setTimeout> | undefined;
 
     async function poll() {
-      // Replays report their progress twice a second and can be over in seconds, so keep up with them
-      let delayMs = 2000;
+      polling = true;
+      // As often as the worker reports (from the server's memory, not the database), so the live pulse beats
+      // with each report; twice that while catching up, which can be over in seconds
+      let delayMs = 1000;
 
       try {
         const snapshot = await getWorkerMetrics(worker.id);
@@ -48,20 +51,35 @@ export function WorkerDetail({worker, events, onClose, onStop}: WorkerDetailProp
           setMetrics(snapshot);
           setMetricsError(null);
         }
-        if (snapshot?.replay) delayMs = 500;
+        if (snapshot?.progress && !snapshot.progress.live) delayMs = 500;
       } catch (err) {
         if (!cancelled) setMetricsError((err as Error).message);
       }
 
+      polling = false;
       if (!cancelled) timeout = setTimeout(poll, delayMs);
     }
 
+    // A background tab's timers are slowed right down, so on coming back, catch up at once rather than whenever
+    // the slowed timer next fires
+    function onVisible() {
+      if (document.visibilityState === "visible" && !polling) {
+        clearTimeout(timeout);
+        poll();
+      }
+    }
+
     poll();
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       cancelled = true;
       clearTimeout(timeout);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, [worker.id, isActive]);
+
+  // The health badge's list of issues, opened by clicking it
+  const [showIssues, setShowIssues] = useState(false);
 
   return (
     <div className="overlay" onClick={onClose}>
@@ -69,9 +87,11 @@ export function WorkerDetail({worker, events, onClose, onStop}: WorkerDetailProp
         <div className="drawer-header">
           <div>
             <h2>{eventName}</h2>
-            <div style={{marginBottom: "0.4rem"}}>
+            <div className="drawer-badges">
               <StatusBadge status={worker.status} />
+              <HealthBadge health={worker.health} onClick={() => setShowIssues((shown) => !shown)} />
             </div>
+            {showIssues && <HealthIssueList health={worker.health} />}
             <span className="text-muted mono">{worker.id}</span>
           </div>
 
@@ -148,12 +168,16 @@ export function WorkerDetail({worker, events, onClose, onStop}: WorkerDetailProp
             <p className="text-muted">Waiting for the worker's first metrics report…</p>
           )}
 
-          {isActive && metrics && <TimingConsole metrics={metrics} />}
+          {isActive && metrics && <TimingConsole key={worker.id} metrics={metrics} />}
         </section>
 
         <section className="drawer-section">
           <h3>Logs</h3>
-          <LogTerminal workerId={worker.id} containerName={worker.container_name} isActive={isActive} />
+          <WorkerLog
+            workerId={worker.id}
+            containerName={worker.container_name}
+            isActive={isActive}
+          />
         </section>
       </div>
     </div>

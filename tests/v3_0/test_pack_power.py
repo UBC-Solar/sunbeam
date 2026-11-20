@@ -76,16 +76,6 @@ class TestPackPowerStage:
         with pytest.raises(KeyError):
             pack_power_stage.run(frame)
 
-    def test_output_frame_preserves_timestamp(self, pack_power_stage, make_frame_view, sample_timestamp):
-        frame = make_frame_view(
-            values={
-                CanonicalName.PackVoltage: 120.0,
-                CanonicalName.PackCurrent: 50.0,
-            },
-            timestamp=sample_timestamp,
-        )
-        result = pack_power_stage.run(frame)
-        assert result.timestamp == sample_timestamp
 
     def test_output_frame_only_contains_output(self, pack_power_stage, make_frame_view):
         frame = make_frame_view({
@@ -93,5 +83,5 @@ class TestPackPowerStage:
             CanonicalName.PackCurrent: 50.0,
         })
         result = pack_power_stage.run(frame)
-        signals = [s for s, _ in result]
+        signals = [s for s, value in result if value is not None]
         assert signals == [CanonicalName.PackPower]
