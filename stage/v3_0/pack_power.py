@@ -1,21 +1,18 @@
 from data_tools.localization import CanonicalName
-from state.frame import Frame, FrameView
-from typing import ClassVar
+
 from stage.stage import Stage
+from stage.trigger import Every
+from state.frame import Frame, FrameView
+
 
 class PackPower(Stage):
-    stage_name: ClassVar[str] = "PackPower"
-    inputs: ClassVar[list[str]] = [CanonicalName.PackVoltage, CanonicalName.PackCurrent]
-    outputs: ClassVar[list[str]] = [CanonicalName.PackPower]
-    frequency: ClassVar[float] = 5
+    stage_name = "PackPower"
+    inputs = [CanonicalName.PackVoltage, CanonicalName.PackCurrent]
+    outputs = [CanonicalName.PackPower]
+    trigger = Every(hz=5)
 
-    def run(self, input_frame: FrameView) -> Frame:
-        new_frame = Frame.from_view(input_frame)
+    def run(self, inputs: FrameView) -> Frame:
+        pack_voltage = inputs.read(CanonicalName.PackVoltage)
+        pack_current = inputs.read(CanonicalName.PackCurrent)
 
-        pack_voltage = input_frame.read(CanonicalName.PackVoltage)
-        pack_current = input_frame.read(CanonicalName.PackCurrent)
-
-        pack_power = pack_voltage * pack_current
-        new_frame.write(CanonicalName.PackPower, pack_power)
-
-        return new_frame
+        return Frame(inputs.timestamp, {CanonicalName.PackPower: pack_voltage * pack_current})

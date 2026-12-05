@@ -1,21 +1,26 @@
-from server.routes import data, debug, events, workers, pipeline_editions
-from server.services.watchdog_service import WatchdogService
-from server.preflight import check_docker, check_postgres
-from server.db import get_engine
-from server.migrations import upgrade_database
-from config import VehicleManager, EventManager, SignalManager
-from fastapi.middleware.cors import CORSMiddleware
-from config.context import Context, ServiceType
-from stage.stage_library import StageLibrary
-from sqlalchemy import create_engine, text
-from dataclasses import dataclass
-from docker.errors import DockerException
-from fastapi import FastAPI, HTTPException
-from typing import Mapping
-import pathlib
 import logging
 from contextlib import asynccontextmanager
+
 import docker
+import pydantic
+from docker.errors import DockerException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy import create_engine, text
+
+from config import SignalManager
+from config.context import Context
+from server.db import get_engine
+from server.errors import Conflict
+from server.migrations import upgrade_database
+from server.preflight import check_docker, check_postgres
+from server.routes import connections, data, events, pipeline_editions, vehicles, workers
+from server.services.connection_service import ConnectionTestFailed
+from server.services.image_builder import WorkerImageBuilder
+from server.services.sample_counts import SampleCounts
+from server.services.watchdog_service import WatchdogService
+from stage.stage_library import StageLibrary
 
 logging.basicConfig(
     level=logging.INFO,
@@ -24,81 +29,37 @@ logging.basicConfig(
 
 logger = logging.getLogger("sunbeam.server")
 
-_watchdog: WatchdogService | None = None
-
-
-@dataclass
-class PipelineWorker:
-    pipeline_edition: str
-    docker_image: str
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # See https://fastapi.tiangolo.com/advanced/events/#use-case
-    global _watchdog
-
     on_startup()
 
-    _watchdog = WatchdogService()
-    _watchdog.start()
-
+    watchdog = WatchdogService()
+    watchdog.start()
     yield
+    watchdog.stop()
 
-    _watchdog.stop()
-    on_shutdown()
-
-
-PROJECT_ROOT = pathlib.Path(__file__).parent.parent.absolute()
-
-
-def build_workers() -> Mapping[str, PipelineWorker]:
-    library = StageLibrary()
-    client = docker.from_env()
-
-    worker_versions = {}
-    for pipeline_edition in library.pipeline_editions:
-        tag = f"sunbeam-worker:{pipeline_edition}"
-        logger.info("Building worker image: %s", tag)
-
-        client.images.build(
-            path=str(PROJECT_ROOT),
-            dockerfile="pipeline/Dockerfile",
-            tag=tag,
-            rm=True,
-            buildargs={
-                "PIPELINE_EDITION": pipeline_edition,
-            },
-        )
-
-        worker_versions[pipeline_edition] = PipelineWorker(pipeline_edition, tag)
-        logger.info("Built worker image: %s", tag)
-
-    return worker_versions
-
-
-def on_shutdown():
-    pass
 
 def on_startup() -> None:
-    Context.load(ServiceType.Server)
-
     logger.info("Resolved server configuration: %s", Context().describe())
 
     engine = create_engine(Context().sunbeam_db.build_url(), echo=False)
+    try:
+        check_postgres(engine)
+        check_docker()
 
-    check_postgres(engine)
-    check_docker()
+        upgrade_database(engine)
 
-    upgrade_database(engine)
+        SignalManager.sync_signals(engine)
+    finally:
+        engine.dispose()
 
-    VehicleManager().sync_vehicles(engine)
-    EventManager().sync_events(engine)
-    SignalManager.sync_signals(engine)
-
-    engine.dispose()
-
-    build_workers()
+    # One worker image per pipeline edition (each has its own extra) from this copy of the code; launches from a git
+    # ref build their own
+    builder = WorkerImageBuilder(docker.from_env())
+    for pipeline_edition in StageLibrary().pipeline_editions:
+        builder.build_local(pipeline_edition)
 
 
 def health() -> dict[str, str]:
@@ -120,12 +81,38 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+def _error_handler(status_code: int):
+    async def handle(request: Request, exc: Exception) -> JSONResponse:
+        # pydantic's ValidationError is a ValueError too, but one raised inside a route is a bug in the server, not
+        # a bad request (bad request bodies are rejected before the route runs, as 422s)
+        if isinstance(exc, pydantic.ValidationError):
+            raise exc
+        return JSONResponse(status_code=status_code, content={"detail": str(exc)})
+    return handle
+
+
+API_DESCRIPTION = """
+Runs and supervises sunbeam workers and serves the telemetry they write. Everything is reachable only inside the
+Tailnet, so there's no authentication.
+
+- **Events** are identified by id, except in the telemetry routes (`/events/{event_name}/...`), which use the name.
+  Signals are identified by name within their event.
+- **Datetimes** sent must have a time zone (`2026-07-20T12:00:00Z`); naive ones are 422. Datetimes returned are ISO
+  8601, except the telemetry routes' `timestamps`, which are epoch milliseconds.
+- **Errors** are `{"detail": "..."}`: 404 for something that doesn't exist, 409 for a clash with existing state (a
+  taken name, an event with an active worker), 400 for a valid request the server can't act on (an unknown edition
+  or git ref), 422 for a malformed request or a connection that fails its test on launch.
+"""
+
+
 def create_app(lifespan=lifespan) -> FastAPI:
     """
     Build the FastAPI application. Tests can pass lifespan=None to skip the
     Postgres/Docker startup checks and override dependencies instead.
     """
-    app = FastAPI(title="Sunbeam Server", lifespan=lifespan)
+    app = FastAPI(title="Sunbeam Server", description=API_DESCRIPTION, lifespan=lifespan)
+    # Per app rather than global, so each test's app (and database) starts with no cached counts
+    app.state.sample_counts = SampleCounts()
 
     app.add_middleware(
         CORSMiddleware,
@@ -138,13 +125,20 @@ def create_app(lifespan=lifespan) -> FastAPI:
         allow_headers=["*"],
     )
 
+    # How service exceptions become responses (see server/errors.py); the most specific class wins
+    app.add_exception_handler(LookupError, _error_handler(404))
+    app.add_exception_handler(Conflict, _error_handler(409))
+    app.add_exception_handler(ConnectionTestFailed, _error_handler(422))
+    app.add_exception_handler(ValueError, _error_handler(400))
+
     app.get("/health")(health)
 
     app.include_router(events.router)
+    app.include_router(vehicles.router)
     app.include_router(workers.router)
     app.include_router(pipeline_editions.router)
+    app.include_router(connections.router)
     app.include_router(data.router)
-    app.include_router(debug.router)
 
     return app
 

@@ -1,8 +1,9 @@
 import {useMemo, useState} from "react";
-import {ACTIVE_STATUSES, Event, WorkerRun} from "../api";
+import {ACTIVE_STATUSES, Event, WorkerRun, shortRef} from "../api";
 import {formatDuration, formatRelative} from "../time";
 import {ConfirmButton} from "./ConfirmButton";
 import {StatusBadge} from "./StatusBadge";
+import {HealthDot} from "./HealthBadge";
 
 type WorkersTableProps = {
   workers: WorkerRun[];
@@ -51,10 +52,9 @@ export function WorkersTable({workers, events, onSelect, onStop}: WorkersTablePr
           <tr>
             <th>Status</th>
             <th>Event</th>
-            <th>Edition</th>
+            <th>Edition · connection</th>
             {tab === "active" ? (
               <>
-                <th>Stage</th>
                 <th>Message</th>
                 <th>Heartbeat</th>
               </>
@@ -70,7 +70,7 @@ export function WorkersTable({workers, events, onSelect, onStop}: WorkersTablePr
         <tbody>
           {rows.length === 0 && (
             <tr className="empty-row">
-              <td colSpan={7}>
+              <td colSpan={6}>
                 {tab === "active" ? "No active workers." : "No past runs yet."}
               </td>
             </tr>
@@ -79,14 +79,20 @@ export function WorkersTable({workers, events, onSelect, onStop}: WorkersTablePr
           {rows.map((worker) => (
             <tr key={worker.id} className="clickable" onClick={() => onSelect(worker)}>
               <td>
-                <StatusBadge status={worker.status} />
+                <span className="status-cell">
+                  <StatusBadge status={worker.status} />
+                  <HealthDot health={worker.health} />
+                </span>
               </td>
               <td>{eventNameById.get(String(worker.event_id)) ?? worker.event_id}</td>
-              <td className="text-secondary">{worker.pipeline_edition}</td>
+              <td className="text-secondary wrap">
+                {worker.pipeline_edition}
+                {worker.source_ref ? ` @ ${shortRef(worker.source_ref)}` : ""}
+                {worker.influx_connection_name ? ` · ${worker.influx_connection_name}` : ""}
+              </td>
               {tab === "active" ? (
                 <>
-                  <td className="text-secondary">{worker.current_stage ?? "—"}</td>
-                  <td className="text-secondary">{worker.status_message ?? "—"}</td>
+                  <td className="text-secondary wrap">{worker.status_message ?? "—"}</td>
                   <td className="text-muted">{formatRelative(worker.last_heartbeat_at)}</td>
                 </>
               ) : (
@@ -94,7 +100,7 @@ export function WorkersTable({workers, events, onSelect, onStop}: WorkersTablePr
                   <td className="text-secondary">
                     {formatDuration(worker.started_at, worker.stopped_at)}
                   </td>
-                  <td className="text-secondary" title={worker.failure_reason ?? undefined}>
+                  <td className="text-secondary wrap" title={worker.failure_reason ?? undefined}>
                     {worker.status_message ?? worker.failure_reason ?? "—"}
                   </td>
                 </>

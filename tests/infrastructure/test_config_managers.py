@@ -1,23 +1,12 @@
-import tomllib
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from config import EVENTS_PATH, VEHICLES_PATH, EventManager, SignalManager, VehicleManager
-from db.sunbeamdb.models import Event, EventStatus, Signal, Vehicle
-
-
-@pytest.fixture
-def raw_vehicles():
-    with open(VEHICLES_PATH, "rb") as f:
-        return tomllib.load(f)["vehicle"]
-
-
-@pytest.fixture
-def raw_events():
-    with open(EVENTS_PATH, "rb") as f:
-        return tomllib.load(f)["event"]
+from config import SignalManager
+from config.events import load_event
+from db.sunbeamdb.models import Event, Signal, Vehicle
 
 
 def count(engine, model) -> int:
@@ -25,68 +14,33 @@ def count(engine, model) -> int:
         return session.scalar(select(func.count()).select_from(model))
 
 
-class TestVehicleManager:
-    def test_sync_creates_all_configured_vehicles(self, engine, raw_vehicles):
-        VehicleManager().sync_vehicles(engine)
+class TestLoadEvent:
+    def test_loads_the_event_from_the_database(self, engine, seeded_event):
+        event = load_event(engine, seeded_event.event_name)
 
-        with Session(engine) as session:
-            names = set(session.scalars(select(Vehicle.name)))
+        assert event.name == seeded_event.event_name
+        assert event.pipeline_edition == "v3_0"
+        assert event.stages == ["MotorPower"]
+        assert event.starts_at.tzinfo is not None
+        assert event.ends_at is None and not event.is_past()
 
-        assert names == {vehicle["name"] for vehicle in raw_vehicles}
-
-    def test_sync_is_idempotent(self, engine, raw_vehicles):
-        VehicleManager().sync_vehicles(engine)
-        VehicleManager().sync_vehicles(engine)
-
-        assert count(engine, Vehicle) == len(raw_vehicles)
-
-
-class TestEventManager:
-    def test_sync_requires_vehicles(self, engine):
-        with pytest.raises(RuntimeError, match="not found"):
-            EventManager().sync_events(engine)
-
-    def test_sync_creates_all_configured_events(self, engine, raw_events):
-        VehicleManager().sync_vehicles(engine)
-        EventManager().sync_events(engine)
-
-        with Session(engine) as session:
-            events = session.scalars(select(Event)).all()
-
-        assert {event.name for event in events} == {
-            event["name"] for event in raw_events
-        }
-        assert all(event.status == EventStatus.UNPROCESSED for event in events)
-
-    def test_sync_is_idempotent(self, engine, raw_events):
-        VehicleManager().sync_vehicles(engine)
-        EventManager().sync_events(engine)
-        EventManager().sync_events(engine)
-
-        assert count(engine, Event) == len(raw_events)
-
-    def test_lookup_helpers_agree_with_toml(self, raw_events):
-        manager = EventManager()
-        first = raw_events[0]
-
-        event = manager.get_event(first["name"])
-
-        assert event.stages == first["stages"]
-        assert event.pipeline_edition == first["pipeline_edition"]
-        assert event.starts_at.date().isoformat() == str(first["starts_at"])[:10]
-
-    def test_unknown_event_raises(self):
-        manager = EventManager()
-
-        with pytest.raises(ValueError, match="not found"):
-            manager.get_event("no-such-event")
+    def test_unknown_event_raises(self, engine):
+        with pytest.raises(LookupError, match="not found"):
+            load_event(engine, "no-such-event")
 
 
 class TestSignalManager:
     @pytest.fixture
     def synced_engine(self, engine):
-        VehicleManager().sync_vehicles(engine)
-        EventManager().sync_events(engine)
+        with Session(engine) as session:
+            vehicle = Vehicle(name="Brightside")
+            session.add(vehicle)
+            session.flush()
+            session.add(Event(
+                name="FSGP_2024_Day_1", vehicle_id=vehicle.id, pipeline_edition="v3_0",
+                stages=["MotorPower"], starts_at=datetime(2024, 7, 16, 15, tzinfo=UTC),
+            ))
+            session.commit()
         return engine
 
     def test_sync_creates_signals_for_events(self, synced_engine):

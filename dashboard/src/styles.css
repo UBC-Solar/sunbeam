@@ -17,6 +17,15 @@
   --status-serious: #ec835a;
   --status-critical: #d03b3b;
   --status-neutral: #898781;
+
+  /* Text colours for the terminal-style views (LogTerminal), readable on --surface-2 */
+  --term-info: #2a6fc4;
+  --term-warning: #9a6200;
+  --term-error: #b8312f;
+  --term-ok: #19803a;
+  --term-logger: #7a4fc7;
+  --term-warning-row: rgba(250, 178, 25, 0.06);
+  --term-error-row: rgba(208, 59, 59, 0.08);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -39,6 +48,14 @@
     --status-serious: #ec835a;
     --status-critical: #d03b3b;
     --status-neutral: #898781;
+
+    --term-info: #60a5fa;
+    --term-warning: #fbbf24;
+    --term-error: #f87171;
+    --term-ok: #4ade80;
+    --term-logger: #a78bfa;
+    --term-warning-row: rgba(251, 191, 36, 0.06);
+    --term-error-row: rgba(248, 113, 113, 0.09);
   }
 }
 
@@ -100,12 +117,12 @@ h3 {
   margin-bottom: 0.9rem;
 }
 
-select, button {
+select, button, input[type="text"], input[type="password"], input[type="datetime-local"], textarea {
   font-family: inherit;
   font-size: 0.85rem;
 }
 
-select {
+select, input[type="text"], input[type="password"], input[type="datetime-local"], textarea {
   background: var(--surface-2);
   color: var(--text-primary);
   border: 1px solid var(--border);
@@ -164,6 +181,12 @@ tbody td {
   vertical-align: middle;
 }
 
+/* Long refs, connection names, and messages wrap rather than widening the table */
+tbody td.wrap {
+  overflow-wrap: anywhere;
+  max-width: 22rem;
+}
+
 tbody tr {
   transition: background 0.1s ease;
 }
@@ -186,6 +209,11 @@ tbody tr.clickable:hover {
   display: flex;
   gap: 0.4rem;
   margin-bottom: 0.9rem;
+}
+
+/* Tabs in place of a card's title */
+.card-tabs {
+  margin-bottom: 0;
 }
 
 .tab {
@@ -241,7 +269,7 @@ tbody tr.clickable:hover {
 }
 
 .drawer {
-  width: min(640px, 100%);
+  width: min(760px, 100%);
   height: 100%;
   background: var(--page);
   border-left: 1px solid var(--border);
@@ -257,9 +285,10 @@ tbody tr.clickable:hover {
   margin-bottom: 1.25rem;
 }
 
+/* Two label-value pairs per row; long values (the message, a failure) take a row to themselves */
 .drawer-meta {
   display: grid;
-  grid-template-columns: auto 1fr;
+  grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr);
   gap: 0.3rem 1rem;
   font-size: 0.82rem;
   color: var(--text-secondary);
@@ -272,113 +301,25 @@ tbody tr.clickable:hover {
 .drawer-meta dd {
   margin: 0;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
-.bar-row {
-  display: grid;
-  grid-template-columns: 120px 1fr auto;
-  align-items: center;
-  gap: 0.6rem;
-  font-size: 0.78rem;
-  margin-bottom: 0.45rem;
+.drawer-meta dt.wide {
+  grid-column: 1;
 }
 
-.bar-track {
-  position: relative;
-  height: 14px;
-  background: var(--gridline);
-  border-radius: 4px;
-  overflow: hidden;
+.drawer-meta dd.wide {
+  grid-column: 2 / -1;
 }
 
-.bar-fill {
-  position: absolute;
-  inset: 0 auto 0 0;
-  border-radius: 4px;
-  background: var(--accent);
-}
+@media (max-width: 600px) {
+  .drawer-meta {
+    grid-template-columns: max-content minmax(0, 1fr);
+  }
 
-.bar-fill.stage {
-  background: var(--text-muted);
-}
-
-.bar-value {
-  font-variant-numeric: tabular-nums;
-  color: var(--text-secondary);
-  min-width: 4.5rem;
-  text-align: right;
-}
-
-.split-bar {
-  display: flex;
-  height: 20px;
-  border-radius: 6px;
-  overflow: hidden;
-  background: var(--gridline);
-  gap: 2px;
-}
-
-.split-bar-segment {
-  height: 100%;
-}
-
-.legend {
-  display: flex;
-  gap: 1.1rem;
-  font-size: 0.78rem;
-  color: var(--text-secondary);
-  margin-top: 0.4rem;
-}
-
-.legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
-}
-
-.legend-swatch {
-  width: 10px;
-  height: 10px;
-  border-radius: 2px;
-}
-
-.stage-list {
-  margin-left: 1.2rem;
-  padding-top: 0.2rem;
-}
-
-.log-viewer {
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 0.75rem 0.9rem;
-  font-size: 0.76rem;
-  line-height: 1.5;
-  max-height: 360px;
-  overflow-y: auto;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.log-line {
-  color: var(--text-secondary);
-}
-
-.log-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-  margin-bottom: 0.6rem;
-}
-
-.pill-toggle {
-  border-radius: 999px;
-}
-
-.pill-toggle.on {
-  background: var(--status-good);
-  border-color: var(--status-good);
-  color: #ffffff;
+  .drawer-meta dd.wide {
+    grid-column: 2;
+  }
 }
 
 .error-banner {
@@ -391,49 +332,493 @@ tbody tr.clickable:hover {
   margin-bottom: 1rem;
 }
 
-.stat-row {
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.35);
   display: flex;
-  gap: 1.75rem;
-  margin-bottom: 1rem;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  z-index: 30;
 }
 
-.stat-tile .stat-label {
-  font-size: 0.72rem;
+.modal {
+  width: min(440px, 100%);
+  background: var(--page);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 1.4rem 1.5rem 1.25rem;
+}
+
+.modal-subtitle {
+  font-size: 0.82rem;
+  margin: -0.4rem 0 1.1rem;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  margin-bottom: 1rem;
+  font-size: 0.85rem;
+}
+
+.field-label {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.field-hint {
+  display: block;
+  color: var(--text-muted);
+  font-size: 0.76rem;
+}
+
+.field-checkbox {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 0.55rem;
+}
+
+.field-checkbox input {
+  margin: 0.15rem 0 0;
+}
+
+.field-checkbox input:disabled + span {
+  opacity: 0.75;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-top: 1.25rem;
+}
+
+input[type="text"].mono, input[type="password"].mono {
+  font-size: 0.8rem;
+}
+
+.segmented {
+  display: flex;
+  gap: 1rem;
+}
+
+.segmented label {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+/* Only groups fields so they can be disabled together; fieldsets otherwise grow to their content's width */
+.plain-fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
+.field-row {
+  display: flex;
+  gap: 0.75rem;
+}
+
+.field-row .field {
+  flex: 1;
+  min-width: 0;
+}
+
+.modal-wide {
+  width: min(540px, 100%);
+}
+
+.stage-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 1rem;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-1);
+}
+
+.stage-picker label {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  cursor: pointer;
+}
+
+.add-stage {
+  display: flex;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+
+.add-stage input {
+  flex: 1;
+  min-width: 0;
+}
+
+.modal-actions .spacer {
+  flex: 1;
+}
+
+.test-steps {
+  list-style: none;
+  margin: 0 0 1rem;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-1);
+  font-size: 0.8rem;
+}
+
+.test-steps li {
+  display: flex;
+  gap: 0.5rem;
+  padding: 0.15rem 0;
+}
+
+.test-steps .step-name {
+  min-width: 4.5rem;
+  color: var(--text-secondary);
+}
+
+.default-star {
+  color: var(--status-warning);
+}
+
+/* A running worker's metrics (TimingConsole): a dense, monospaced readout, like a CLI's status display */
+.console {
+  --segment: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.75rem;
+  line-height: 1.7;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.25rem 0.9rem;
+}
+
+.console-section {
+  padding: 0.6rem 0;
+}
+
+.drawer-section {
+  margin: 1.5rem 0;
+}
+
+.console-section + .console-section {
+  border-top: 1px dashed var(--baseline);
+}
+
+.console-line {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  white-space: nowrap;
+}
+
+.console-stats {
+  gap: 1.4rem;
+  flex-wrap: wrap;
+}
+
+/* Before "live": a dot that blinks once with each metrics report, and stays dim if they stop coming */
+.live-pulse {
+  display: inline-block;
+  width: 0.5em;
+  height: 0.5em;
+  margin-right: 0.5em;
+  border-radius: 50%;
+  vertical-align: 0.05em;
+  background: var(--status-good);
+  animation: live-pulse 1s steps(1, end) forwards;
+}
+
+/* On for half a second, like a terminal cursor's blink, then off until the next report */
+@keyframes live-pulse {
+  0% { opacity: 1; }
+  50%, 100% { opacity: 0.3; }
+}
+
+.console-label {
+  /* Wide enough for the longest label, "catching up", so the bar after it never moves or overlaps */
+  flex: none;
+  min-width: 13ch;
   color: var(--text-muted);
   text-transform: uppercase;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.06em;
+  font-size: 0.68rem;
 }
 
-.stat-tile .stat-value {
-  font-size: 1.3rem;
+.console-dim {
+  color: var(--text-muted);
+}
+
+.console-strong {
+  font-weight: 600;
+  min-width: 6ch;
+}
+
+.console-warn {
+  color: var(--status-warning);
+}
+
+/* Whole segments, filled from the left, so a bar reads like block characters */
+.console-bar {
+  flex: none;
+  width: calc(24 * var(--segment));
+  height: 0.7rem;
+  background: repeating-linear-gradient(90deg, var(--gridline) 0 4px, transparent 4px var(--segment));
+}
+
+.console-bar-fill {
+  display: block;
+  height: 100%;
+  background: repeating-linear-gradient(90deg, var(--accent) 0 4px, transparent 4px var(--segment));
+}
+
+.console-bar-fill.dim {
+  background: repeating-linear-gradient(90deg, var(--text-muted) 0 4px, transparent 4px var(--segment));
+}
+
+/* name | avg | max | share bar | share %: fixed columns, so nothing can overlap */
+.console-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 8ch 8ch calc(24 * var(--segment)) 5ch;
+  align-items: center;
+  column-gap: 1.5ch;
+}
+
+/* Same font size as the rows: the columns are measured in ch, which a smaller font would shrink */
+.console-row.header {
+  color: var(--text-muted);
+  text-transform: uppercase;
+}
+
+.console-row.pipeline {
+  margin-top: 0.35rem;
   font-weight: 600;
 }
-.progress-header {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 1rem;
-  margin-bottom: 0.45rem;
-  font-size: 0.82rem;
+
+.console-row.stage {
+  color: var(--text-secondary);
 }
 
-.progress-pct {
-  font-size: 1.3rem;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
+.console-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.progress-track {
-  height: 12px;
-  background: var(--accent-track);
-  border-radius: 6px;
+.console-tree {
+  color: var(--text-muted);
+  margin: 0 1ch 0 0.5ch;
+}
+
+.console-num {
+  text-align: right;
+}
+
+/* A worker's logs (LogTerminal), the same monospaced look as the timing console, in the dashboard's theme */
+.terminal {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.72rem;
+  background: var(--surface-2);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+  border-radius: 8px;
   overflow: hidden;
 }
 
-.progress-fill {
-  height: 100%;
-  background: var(--accent);
-  border-radius: 6px;
-  /* Ease between reports (twice a second) instead of jumping */
-  transition: width 0.4s ease-out;
+.terminal-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.4rem 0.6rem 0.4rem 0.8rem;
+  border-bottom: 1px dashed var(--baseline);
+  color: var(--text-muted);
 }
+
+.terminal-bar .spacer {
+  flex: 1;
+}
+
+.terminal-button {
+  font: inherit;
+  background: transparent;
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.1rem 0.55rem;
+}
+
+.terminal-button:hover:not(:disabled) {
+  border-color: var(--baseline);
+  color: var(--text-primary);
+}
+
+.terminal-button.on {
+  color: var(--term-ok);
+  border-color: var(--term-ok);
+}
+
+.terminal-body {
+  max-height: 440px;
+  overflow-y: auto;
+  padding: 0.5rem 0;
+  line-height: 1.6;
+  scrollbar-color: var(--baseline) transparent;
+}
+
+/* time | level | logger and message, the message wrapping under itself */
+.term-line {
+  display: grid;
+  grid-template-columns: 12ch 3ch minmax(0, 1fr);
+  column-gap: 1.5ch;
+  padding: 0 0.8rem;
+}
+
+.term-line.level-WARNING {
+  background: var(--term-warning-row);
+}
+
+.term-line.level-ERROR,
+.term-line.level-CRITICAL {
+  background: var(--term-error-row);
+}
+
+.term-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.term-time,
+.term-dim,
+.term-key {
+  color: var(--text-muted);
+}
+
+.term-dim {
+  padding: 0 0.8rem;
+}
+
+.term-level {
+  font-weight: 600;
+}
+
+.term-level.level-DEBUG { color: var(--text-muted); }
+.term-level.level-INFO { color: var(--term-info); }
+.term-level.level-WARNING { color: var(--term-warning); }
+.term-level.level-ERROR { color: var(--term-error); }
+.term-level.level-CRITICAL { color: var(--surface-2); background: var(--term-error); }
+
+.term-logger {
+  color: var(--term-logger);
+}
+
+.term-ok {
+  color: var(--term-ok);
+}
+
+.term-bad,
+.term-error-text {
+  color: var(--term-error);
+}
+
+/* Level toggles in a terminal's bar: coloured like the level when on, muted when off */
+.terminal-button.level-toggle {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.terminal-button.level-toggle.on.level-DEBUG { color: var(--text-secondary); border-color: var(--text-secondary); }
+.terminal-button.level-toggle.on.level-INFO { color: var(--term-info); border-color: var(--term-info); }
+.terminal-button.level-toggle.on.level-WARNING { color: var(--term-warning); border-color: var(--term-warning); }
+.terminal-button.level-toggle.on.level-ERROR { color: var(--term-error); border-color: var(--term-error); }
+
+.terminal-divider {
+  width: 1px;
+  align-self: stretch;
+  margin: 0 0.15rem;
+  background: var(--border);
+}
+
+.term-hidden-note {
+  margin-top: 0.35rem;
+  font-style: italic;
+}
+
+/* A worker's status and health, side by side in its drawer */
+.drawer-badges {
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+  margin-bottom: 0.4rem;
+}
+
+/* Healthy says so quietly; an issue is a button that shows it in the log */
+.health-badge {
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 500;
+  background: none;
+  border: none;
+  padding: 0;
+}
+
+.health-badge.quiet {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+button.health-badge {
+  cursor: pointer;
+}
+
+button.health-badge:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.health-badge.warning { color: var(--term-warning); }
+.health-badge.warning .badge-dot { background: var(--status-warning); }
+
+/* The issues behind the health badge, under it once clicked */
+.health-issues {
+  list-style: none;
+  margin: 0 0 0.5rem;
+  padding: 0.4rem 0 0.4rem 0.7rem;
+  border-left: 2px solid var(--status-warning);
+  font-size: 0.8rem;
+  display: grid;
+  grid-template-columns: max-content max-content 1fr;
+  column-gap: 0.9rem;
+  row-gap: 0.15rem;
+}
+
+.health-issues li {
+  display: contents;
+}
+
+.status-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.health-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.health-dot.warning { background: var(--status-warning); }

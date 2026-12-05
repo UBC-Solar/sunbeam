@@ -1,21 +1,29 @@
 import {useEffect, useMemo, useState} from "react";
 import {
+  Connection,
   Event,
+  LaunchOptions,
+  Vehicle,
   WorkerRun,
+  getConnections,
   getEvents,
-  getPipelineEditions,
+  getVehicles,
   getWorkers,
   launchWorker,
   stopWorker,
 } from "./api";
+import {ConnectionsPanel} from "./components/ConnectionsPanel";
+import {EventsPanel} from "./components/EventsPanel";
+import {LaunchDialog} from "./components/LaunchDialog";
 import {WorkerDetail} from "./components/WorkerDetail";
 import {WorkersTable} from "./components/WorkersTable";
 
 function App() {
   const [events, setEvents] = useState<Event[]>([]);
   const [workers, setWorkers] = useState<WorkerRun[]>([]);
-  const [editions, setEditions] = useState<string[]>([]);
-  const [selectedEdition, setSelectedEdition] = useState<string>("");
+  const [connections, setConnections] = useState<Connection[]>([]);
+  const [vehicles, setVehicles] = useState<Vehicle[]>([]);
+  const [launchingEvent, setLaunchingEvent] = useState<Event | null>(null);
   const [selectedWorkerId, setSelectedWorkerId] = useState<string | null>(null);
 
   const [loaded, setLoaded] = useState(false);
@@ -23,22 +31,19 @@ function App() {
 
   async function refresh() {
     try {
-      const [eventsData, workersData, editionsData] = await Promise.all([
+      const [eventsData, workersData, connectionsData, vehiclesData] = await Promise.all([
         getEvents(),
         getWorkers(),
-        getPipelineEditions(),
+        getConnections(),
+        getVehicles(),
       ]);
 
       setEvents(eventsData);
       setWorkers(workersData);
-      setEditions(editionsData);
+      setConnections(connectionsData);
+      setVehicles(vehiclesData);
       setError(null);
       setLoaded(true);
-
-      setSelectedEdition((current) => {
-        if (!current && editionsData.length > 0) return editionsData[0];
-        return current;
-      });
     } catch (err) {
       setError((err as Error).message);
     }
@@ -47,7 +52,13 @@ function App() {
   useEffect(() => {
     refresh();
     const interval = setInterval(refresh, 3000);
-    return () => clearInterval(interval);
+    // A background tab's timers are slowed right down, so refresh as soon as it's looked at again
+    const onVisible = () => document.visibilityState === "visible" && refresh();
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, []);
 
   const selectedWorker = useMemo(
@@ -55,8 +66,9 @@ function App() {
     [workers, selectedWorkerId],
   );
 
-  async function onLaunch(eventId: number) {
-    await launchWorker(eventId, selectedEdition);
+  async function onLaunch(event: Event, options: LaunchOptions) {
+    await launchWorker(event.id, options);
+    setLaunchingEvent(null);
     await refresh();
   }
 
@@ -75,52 +87,13 @@ function App() {
 
       {loaded && (
         <>
-          <div className="card">
-            <div className="card-header">
-              <h2>Events</h2>
-              <label className="text-secondary">
-                Pipeline edition:{" "}
-                <select
-                  value={selectedEdition}
-                  onChange={(e) => setSelectedEdition(e.target.value)}
-                >
-                  {editions.map((edition) => (
-                    <option key={edition} value={edition}>
-                      {edition}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-
-            <table>
-              <thead>
-                <tr>
-                  <th>Event</th>
-                  <th>Description</th>
-                  <th />
-                </tr>
-              </thead>
-              <tbody>
-                {events.length === 0 && (
-                  <tr className="empty-row">
-                    <td colSpan={3}>No events found.</td>
-                  </tr>
-                )}
-                {events.map((event) => (
-                  <tr key={event.id}>
-                    <td>{event.name}</td>
-                    <td className="text-secondary">{event.description ?? "—"}</td>
-                    <td>
-                      <button className="primary" onClick={() => onLaunch(event.id)}>
-                        Launch worker
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <EventsPanel
+            events={events}
+            vehicles={vehicles}
+            canLaunch={connections.length > 0}
+            onLaunch={setLaunchingEvent}
+            onChanged={refresh}
+          />
 
           <WorkersTable
             workers={workers}
@@ -128,7 +101,18 @@ function App() {
             onSelect={(worker) => setSelectedWorkerId(worker.id)}
             onStop={onStop}
           />
+
+          <ConnectionsPanel connections={connections} events={events} onChanged={refresh} />
         </>
+      )}
+
+      {launchingEvent && (
+        <LaunchDialog
+          event={launchingEvent}
+          connections={connections}
+          onCancel={() => setLaunchingEvent(null)}
+          onLaunch={(options) => onLaunch(launchingEvent, options)}
+        />
       )}
 
       {selectedWorker && (

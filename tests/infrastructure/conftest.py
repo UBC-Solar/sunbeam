@@ -1,7 +1,7 @@
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import pytest
@@ -9,62 +9,91 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from config.context import Context, ServiceType
-from db.sunbeamdb.models import Base, Event, EventStatus, Signal, Vehicle
+from db.sunbeamdb.models import Base, Connection, ConnectionKind, Event, Signal, Vehicle
+from db.telemetrydb.connection_check import CheckResult, CheckStep
 from orchestration.control import WorkerControl
 
 
-TEST_CONFIG = {
-    "main": {"default_config": "test"},
-    "worker": {
-        "sunbeamdb": {
-            "test": {
-                "database_host_ip": "localhost",
-                "database_port": 5432,
-                "database_name": "sunbeam_test",
-                "database_username": "test",
-                "database_password": "test",
-            }
-        },
-        "telemetrydb": {
-            "test": {
-                "database_url": "http://localhost:8086",
-                "bucket": "test-bucket",
-                "organization": "test-org",
-                "token": "test-token",
-                "debug": True,
-                "debug_time": "2026-07-01T00:00:00",
-            }
-        },
-        "sunbeam-server": {
-            "test": {
-                "server_url": "localhost",
-                "server_port": 8000,
-                "worker_network": None,
-            }
-        },
-    },
+# What test_context puts in the environment (see config/context.py)
+TEST_ENV = {
+    "SUNBEAM_DATABASE_URL": "postgresql+psycopg://test:test@localhost:5432/sunbeam_test",
+    "SUNBEAM_SERVER_URL": "http://localhost:8000",
+    "SUNBEAM_INFLUX_URL": "http://localhost:8086",
+    "SUNBEAM_INFLUX_ORG": "test-org",
+    "SUNBEAM_INFLUX_BUCKET": "test-bucket",
+    "SUNBEAM_INFLUX_TOKEN": "test-token",
+}
+
+# The connection seed_basic_event makes the default
+TEST_CONNECTION = {
+    "name": "test-influx",
+    "url": "http://influx.test:8086",
+    "organization": "test-org",
+    "bucket": "test-bucket",
+    "token": "test-token",
 }
 
 
 @pytest.fixture
-def test_context():
-    """A Context singleton configured from an in-memory dict, torn down after."""
-    Context._instance = None
-    ctx = Context.from_config(TEST_CONFIG, ServiceType.Worker, "test")
-    yield ctx
-    Context._instance = None
+def test_context(monkeypatch):
+    """ The environment a worker would be launched with; monkeypatch restores it after. """
+    for name, value in TEST_ENV.items():
+        monkeypatch.setenv(name, value)
+
+
+class FakeChecker:
+    """ Stands in for check_influx: records each call, passes unless told to fail. """
+
+    def __init__(self):
+        self.calls = []
+        self.fail_with: str | None = None
+
+    def __call__(self, url, organization, bucket, token, window=None):
+        self.calls.append({"url": url, "organization": organization, "bucket": bucket, "token": token, "window": window})
+        if self.fail_with is not None:
+            return CheckResult([CheckStep("connect", True, "reachable"), CheckStep("data", False, self.fail_with)])
+        return CheckResult([CheckStep("connect", True, "reachable"), CheckStep("bucket", True, "found")])
+
+
+def make_worker_service(docker_client, session_factory=None, *, checker=None, ls_remote=None, **overrides):
+    """ A WorkerService with no real network, database, InfluxDB, or git; git builds run inline. """
+    from server.services.connection_service import ConnectionService
+    from server.services.image_builder import WorkerImageBuilder
+    from server.services.worker_service import WorkerService
+
+    kwargs = {
+        "worker_network": None,
+        "connections": ConnectionService(checker=checker or FakeChecker()),
+        "image_builder": WorkerImageBuilder(
+            docker_client,
+            ls_remote=ls_remote or (lambda remote, ref: ""),
+        ),
+        "session_factory": session_factory,
+        "run_in_background": lambda build: build(),
+        "worker_database_url": "postgresql+psycopg://telemetry:telemetry@db:5432/telemetry",
+        "worker_server_url": "http://server:8000",
+    }
+    kwargs.update(overrides)
+    return WorkerService(docker_client, **kwargs)
 
 
 class FakeClock:
     """
-    Deterministic monotonic clock: sleep() advances time instantly instead of
+    Deterministic clock, both monotonic and wall: sleep() advances time instantly instead of
     blocking, so scheduler tests run in microseconds of wall time.
     """
 
-    def __init__(self, start_ns: int = 0):
+    def __init__(self, start_ns: int = 0, wall_start: datetime = datetime(2026, 7, 1, 12, 0, 0, tzinfo=timezone.utc)):
         self._now_ns = start_ns
+        self._wall_start = wall_start
         self._lock = threading.Lock()
+
+    def now(self) -> datetime:
+        with self._lock:
+            return self._wall_start + timedelta(microseconds=self._now_ns // 1000)
+
+    def monotonic(self) -> float:
+        return self.monotonic_ns() / 1_000_000_000
 
     def monotonic_ns(self) -> int:
         with self._lock:
@@ -110,8 +139,16 @@ class RecordingWriter:
 
     def __init__(self, on_write=None):
         self.frames = []
+        self.checkpoints = []
+        self.logs = []
         self.closed = False
         self._on_write = on_write
+
+    def write_checkpoint(self, checkpoint):
+        self.checkpoints.append(checkpoint)
+
+    def write_log(self, entry):
+        self.logs.append(entry)
 
     def write_frame(self, frame):
         self.frames.append(frame)
@@ -126,7 +163,6 @@ class FakeControl(WorkerControl):
     def __init__(self):
         self.started = False
         self.stopped = False
-        self.stages = []
         self.messages = []
         self.completions = []
         self._stop = threading.Event()
@@ -140,19 +176,11 @@ class FakeControl(WorkerControl):
     def should_stop(self) -> bool:
         return self._stop.is_set()
 
-    def request_stop(self, reason=None):
+    def request_stop(self):
         self._stop.set()
-        if reason is not None:
-            self.messages.append(reason)
-
-    def set_stage(self, stage):
-        self.stages.append(stage)
 
     def set_message(self, message):
         self.messages.append(message)
-
-    def heartbeat_now(self, *, status: str = "running"):
-        pass
 
     def report_metrics(self, payload):
         pass
@@ -226,11 +254,15 @@ class SeededEvent:
     event_name: str
     vehicle_id: int
     signal_ids: dict[str, int]
+    connection_id: int
 
 
 def seed_basic_event(engine) -> SeededEvent:
-    """Insert a vehicle, an unprocessed event, and two signals ('speed', 'power')."""
+    """Insert a vehicle, an unprocessed event, two signals ('speed', 'power'), and a default InfluxDB connection."""
     with Session(engine) as session:
+        connection = Connection(kind=ConnectionKind.INFLUXDB, is_default=True, **TEST_CONNECTION)
+        session.add(connection)
+
         vehicle = Vehicle(name="TestVehicle", description="test")
         session.add(vehicle)
         session.flush()
@@ -241,7 +273,7 @@ def seed_basic_event(engine) -> SeededEvent:
             starts_at=datetime(2026, 7, 1, 12, 0, 0),
             ends_at=None,
             pipeline_edition="v3_0",
-            status=EventStatus.UNPROCESSED,
+            stages=["MotorPower"],
             description="test event",
         )
         session.add(event)
@@ -267,6 +299,7 @@ def seed_basic_event(engine) -> SeededEvent:
             event_name=event.name,
             vehicle_id=vehicle.id,
             signal_ids=signal_ids,
+            connection_id=connection.id,
         )
 
 
@@ -289,8 +322,9 @@ def api_client(session_factory):
 
     from server.deps import get_db, get_db_session_factory
     from server.main import create_app
+    from server.routes.connections import get_connection_service
     from server.routes.workers import get_worker_service
-    from server.services.worker_service import WorkerService
+    from server.services.connection_service import ConnectionService
     from tests.infrastructure.test_worker_service import FakeDockerClient
 
     app = create_app(lifespan=None)
@@ -302,11 +336,14 @@ def api_client(session_factory):
         finally:
             db.close()
 
-    service = WorkerService(FakeDockerClient(), worker_network=None)
+    checker = FakeChecker()
+    service = make_worker_service(FakeDockerClient(), session_factory, checker=checker)
+    connections = ConnectionService(checker=checker)
 
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_db_session_factory] = lambda: session_factory
     app.dependency_overrides[get_worker_service] = lambda: service
+    app.dependency_overrides[get_connection_service] = lambda: connections
 
     with TestClient(app) as client:
         yield client

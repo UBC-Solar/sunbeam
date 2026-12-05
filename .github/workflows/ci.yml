@@ -7,9 +7,7 @@ on:
   workflow_dispatch:
 
 env:
-  # The server and executor extras conflict; the test/dev groups carry the
-  # server-side packages (fastapi, docker) the test suite needs.
-  UV_SYNC_ARGS: --extra executor --extra v3_0 --group test --group dev
+  UV_SYNC_ARGS: --extra server --extra executor --extra v3_0 --all-groups
 
 jobs:
   lint:
@@ -61,3 +59,19 @@ jobs:
       # Locking, timezone, and migration tests against a real TimescaleDB
       # via testcontainers (Docker is available on ubuntu runners).
       - run: uv run --no-sync pytest -m postgres -q
+
+  dashboard:
+    name: Dashboard
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - run: npm ci
+      - run: npm run build

@@ -1,27 +1,32 @@
+import math
+
 from data_tools.localization import CanonicalName
-from state.frame import Frame, FrameView
-from typing import ClassVar
+
+from stage.memory import Memory
 from stage.stage import Stage
+from stage.trigger import Every
+from state.frame import Frame, FrameView
+
 
 class EnergyFromIntegratedPower(Stage):
-    stage_name: ClassVar[str] = "EnergyFromIntegratedPower"
-    inputs: ClassVar[list[str]] = [CanonicalName.IntegratedPackPower, CanonicalName.EnergyVOLExtrapolated]
-    outputs: ClassVar[list[str]] = [CanonicalName.EnergyFromIntegratedPower]
-    frequency: ClassVar[float] = 5
+    stage_name = "EnergyFromIntegratedPower"
+    inputs = [CanonicalName.IntegratedPackPower, CanonicalName.EnergyVOLExtrapolated]
+    outputs = [CanonicalName.EnergyFromIntegratedPower]
+    trigger = Every(hz=5)
 
-    def __init__(self, **kwargs):
-        self.initial_energy: float | None = None
+    # The energy extrapolated from voltage the first time it had a value, which the integrated power is then
+    # subtracted from
+    memory = Memory(initial_energy=None)
 
-    def run(self, input_frame: FrameView) -> Frame:
-        new_frame = Frame.from_view(input_frame)
-        ipp = input_frame.read(CanonicalName.IntegratedPackPower)
-        eve = input_frame.read(CanonicalName.EnergyVOLExtrapolated)
+    def run(self, inputs: FrameView) -> Frame:
+        ipp = inputs.read(CanonicalName.IntegratedPackPower)
+        eve = inputs.read(CanonicalName.EnergyVOLExtrapolated)
 
-        if self.initial_energy is None:
-            self.initial_energy = eve
-        
-        current_energy = self.initial_energy - ipp
+        if self.memory.initial_energy is None:
+            if math.isnan(eve):
+                return Frame(inputs.timestamp, {CanonicalName.EnergyFromIntegratedPower: math.nan})
 
-        new_frame.write(CanonicalName.EnergyFromIntegratedPower, current_energy)
+            self.memory.initial_energy = eve
 
-        return new_frame
+        # A NaN ipp gives NaN, which is right: no value this tick
+        return Frame(inputs.timestamp, {CanonicalName.EnergyFromIntegratedPower: self.memory.initial_energy - ipp})

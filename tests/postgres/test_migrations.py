@@ -1,7 +1,6 @@
 """
-Keeps the Alembic migration chain honest: upgrading a fresh database to head
-must produce the full production schema (including hypertables), and the chain
-must be able to walk back down.
+Keeps the Alembic migrations honest: upgrading a fresh database to head must
+produce the models' schema (plus the hypertable), and it must walk back down.
 """
 import pathlib
 
@@ -20,8 +19,8 @@ EXPECTED_TABLES = {
     "event",
     "signal",
     "worker_run",
-    "raw_sample",
-    "aligned_sample",
+    "connection",
+    "sample",
 }
 
 
@@ -65,7 +64,41 @@ class TestMigrations:
             engine.dispose()
 
         assert EXPECTED_TABLES <= tables
-        assert {"raw_sample", "aligned_sample"} <= hypertables
+        assert hypertables == {"sample"}
+
+    def test_0002_carries_processed_events_and_active_runs_over(self, alembic_config):
+        config, url = alembic_config
+        command.upgrade(config, "0001")
+
+        from sqlalchemy import create_engine
+
+        engine = create_engine(url)
+        try:
+            with engine.begin() as conn:
+                conn.execute(text(
+                    "INSERT INTO event (name, vehicle_id, starts_at, ends_at, pipeline_edition, stages, status) VALUES "
+                    "('done', 1, '2024-07-16 15:00+00', '2024-07-17 04:00+00', 'v3_0', '[]', 'PROCESSED'), "
+                    "('stuck', 1, '2024-07-16 15:00+00', NULL, 'v3_0', '[]', 'ONGOING')"
+                ))
+                # Two "active" runs of one event, which the new unique index wouldn't accept
+                conn.execute(text(
+                    "INSERT INTO worker_run (id, event_id, pipeline_edition, status, stop_requested, created_at) "
+                    "SELECT gen_random_uuid(), id, 'v3_0', 'RUNNING', false, now() - n * interval '1 hour' "
+                    "FROM event, generate_series(0, 1) AS n WHERE name = 'stuck'"
+                ))
+
+            command.upgrade(config, "head")
+
+            with engine.connect() as conn:
+                checkpoints = conn.execute(text(
+                    "SELECT e.name, c.complete, c.watermark = e.ends_at FROM event_checkpoint c JOIN event e ON e.id = c.event_id"
+                )).all()
+                runs = conn.scalars(text("SELECT status FROM worker_run ORDER BY created_at DESC")).all()
+        finally:
+            engine.dispose()
+
+        assert checkpoints == [("done", True, True)]
+        assert runs == ["RUNNING", "LOST"]
 
     def test_downgrade_base_removes_schema(self, alembic_config):
         config, url = alembic_config
@@ -84,6 +117,32 @@ class TestMigrations:
         assert EXPECTED_TABLES.isdisjoint(tables)
 
 
+class TestBaseline:
+    def test_matches_the_models(self, alembic_config):
+        """ Fails when a model changes without a migration: run `alembic revision --autogenerate`. """
+        config, _ = alembic_config
+        command.upgrade(config, "head")
+
+        command.check(config)
+
+    def test_seeds_a_vehicle_and_the_default_connections(self, alembic_config):
+        from sqlalchemy import create_engine
+
+        config, url = alembic_config
+        command.upgrade(config, "head")
+
+        engine = create_engine(url)
+        try:
+            with engine.connect() as conn:
+                connections = conn.execute(text("SELECT name, is_default FROM connection ORDER BY id")).all()
+                vehicles = conn.scalars(text("SELECT name FROM vehicle")).all()
+        finally:
+            engine.dispose()
+
+        assert connections == [("UBC Influx (CAN_log)", True), ("Production (CAN_prod)", False)]
+        assert vehicles == ["Brightside"]
+
+
 class TestServerStartupUpgrade:
     """server.migrations.upgrade_database — what on_startup now runs."""
 
@@ -96,65 +155,18 @@ class TestServerStartupUpgrade:
         assert EXPECTED_TABLES <= tables
         assert "alembic_version" in tables
 
-    def test_pre_alembic_database_is_stamped_then_migrated(self, alembic_config):
-        # Fabricate a genuine legacy database: schema exactly at the baseline
-        # revision, with no alembic_version bookkeeping - what a deployment
-        # created by the old create_schema() looks like.
-        from alembic.script import ScriptDirectory
-        from sqlalchemy import create_engine
-
-        from server.migrations import BASELINE_REVISION, upgrade_database
-
-        config, url = alembic_config
-        command.upgrade(config, BASELINE_REVISION)
-
-        engine = create_engine(url)
-        try:
-            with engine.begin() as conn:
-                conn.execute(text("DROP TABLE alembic_version"))
-                conn.execute(
-                    text(
-                        "INSERT INTO vehicle (name, description) "
-                        "VALUES ('Brightside', 'pre-existing')"
-                    )
-                )
-
-            # Must not raise (a blind `upgrade head` would fail on the
-            # existing tables), must keep existing data, and must carry the
-            # database through every migration after the baseline.
-            upgrade_database(engine)
-
-            with engine.connect() as conn:
-                version = conn.scalar(text("SELECT version_num FROM alembic_version"))
-                vehicles = conn.scalar(text("SELECT count(*) FROM vehicle"))
-                kind_column = conn.scalar(
-                    text(
-                        "SELECT count(*) FROM information_schema.columns "
-                        "WHERE table_name='worker_run' AND column_name='kind'"
-                    )
-                )
-        finally:
-            engine.dispose()
-
-        head = ScriptDirectory.from_config(config).get_current_head()
-        assert version == head
-        assert vehicles == 1
-        assert kind_column == 1
-
     def test_blocked_migration_fails_loudly_instead_of_hanging(self, alembic_config):
         from sqlalchemy import create_engine
 
-        from server.migrations import BASELINE_REVISION, upgrade_database
+        from server.migrations import upgrade_database
 
-        config, url = alembic_config
-        command.upgrade(config, BASELINE_REVISION)
+        _, url = alembic_config
 
         engine = create_engine(url)
         blocker = engine.connect()
         try:
-            # An open transaction holding the table lock - the shape of an
-            # 'idle in transaction' session sitting on worker_run.
-            blocker.execute(text("LOCK TABLE worker_run IN ACCESS EXCLUSIVE MODE"))
+            # An open transaction the migration has to wait for: here one that's creating a table it creates too
+            blocker.execute(text("CREATE TABLE vehicle (id int)"))
 
             with pytest.raises(RuntimeError, match="pg_blocking_pids"):
                 upgrade_database(engine, lock_timeout="500ms")

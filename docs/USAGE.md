@@ -1,293 +1,176 @@
 # Usage
 
-Sunbeam runs in two fundamentally different ways: as a **Docker-orchestrated
-system** (a server that launches and supervises worker containers,
-with a dashboard on top), or as a **bare CLI process** you run directly with
-`uv run sunbeam.py`. This document covers both, plus the dependency-group
-mechanics you need to understand to run anything at all.
+Sunbeam runs either as a Docker system (a server that launches and supervises worker containers, with a dashboard)
+or as a single worker you run with `uv run sunbeam.py`. For what a worker does, see [`STAGES.md`](STAGES.md); for
+the server's API, open `/docs` on a running server (`http://localhost:8000/docs`).
 
-For what a "worker" is actually doing once it's running, see
-[`STAGES.md`](STAGES.md). For the HTTP/SSE surface the server exposes, see
-[`API.md`](API.md).
+## Dependencies
 
-## Dependency Groups, and Why
+`pyproject.toml` has a few shared dependencies plus these extras and groups:
 
-`pyproject.toml` defines several `uv` **extras**
-(`[project.optional-dependencies]`) and **groups** (`[dependency-groups]`).
-Understanding which ones exist and why is the difference between `uv sync`
-working and mysteriously failing:
-
-| Name | Kind | What it's for |
+| Name | Kind | For |
 |---|---|---|
-| `server` | extra | Everything the FastAPI server needs: `fastapi`, `docker` (SDK), `sqlalchemy`, `psycopg`, etc. |
-| `executor` | extra | Everything a worker process needs to *run a pipeline*: `networkx` (graph building), `sqlalchemy`, `psycopg`, `rich` (terminal output). |
-| `v3_0` | extra | Dependencies **specific to the `v3_0` pipeline edition's stages** — currently `influxdb-client` (ingress) plus the `pytest` toolchain for that edition's unit tests. |
-| `v3_1` | extra | Same idea, for a future edition. Currently empty — a placeholder showing the pattern. |
-| `test` | group | Everything the *full* test suite needs beyond an edition + `executor`: `fastapi`, `docker`, `httpx2`, `testcontainers`. |
-| `dev` | group | `ruff`, `mypy`, `alembic` — tooling, not runtime dependencies. |
+| `server` | extra | The server: FastAPI, uvicorn, the Docker SDK, Alembic. |
+| `executor` | extra | A worker: networkx, rich, scipy. |
+| `v3_0`, `v3_1`, `v4_0`, ... | extra | One pipeline edition's stages, beyond `executor`. |
+| `test` | group | pytest, httpx2, testcontainers. |
+| `dev` | group | ruff, mypy. |
 
-Two conflict rules in `[tool.uv].conflicts` are load-bearing:
-
-- **`server` and `executor` are mutually exclusive.** The server never runs
-  pipeline code, and a worker never imports FastAPI/Docker — so a single
-  environment installs exactly one of the two, and `uv` will refuse to
-  resolve a lockfile that asks for both at once.
-- **`v3_0` and `v3_1` are mutually exclusive.** See below.
-
-### Per-Edition Dependency Groups
-
-This is the one worth internalizing: **a pipeline edition's stage code can
-depend on arbitrary third-party packages, and different editions may need
-different (even conflicting) versions or entirely different packages.**
-`v3_0`'s ingress currently needs `influxdb-client`; a hypothetical `v3_1`
-targeting a different telemetry backend might need something else instead,
-or a newer major version of a shared dependency that isn't compatible with
-what `v3_0` pins. Making each edition its own `uv` extra — rather than
-lumping every edition's dependencies into `executor` — means:
-
-- A worker container built for one edition never installs packages another
-  edition needs (see `dockerfiles/worker.Dockerfile`'s
-  `--extra "${PIPELINE_EDITION}"` build arg — this is *why* the image is
-  built per edition, not just per Sunbeam version).
-- Adding a new edition's stage dependency can never break another edition's
-  install, because `uv sync --extra executor --extra v3_1` never resolves
-  `v3_0`'s dependency set at all.
-- The `[tool.uv].conflicts` entry marking `v3_0`/`v3_1` mutually exclusive
-  is what makes `uv` treat this correctly: it's a hard signal that these
-  extras represent alternatives, not additions, so `uv sync --extra v3_0
-  --extra v3_1` is rejected outright instead of silently producing an
-  environment neither edition was tested against.
-
-When you add a new stage that needs a new package, the dependency goes in
-*that stage's edition extra* — see
-[`STAGES.md`](STAGES.md#adding-a-new-stage) step 4. It never goes in
-`executor` or `server` unless every edition, forever, needs it (rare —
-`networkx` is a rare example, since pipeline graph-building is
-edition-independent).
-
-### Common `uv sync` Invocations
+Each edition has its own extra because editions may need conflicting versions of a package. Each gets its own worker
+image (`sunbeam-worker:<edition>`, built with `--extra executor --extra <edition>`), and editions that can't share an
+environment are listed in `[tool.uv].conflicts`. That's also why `--all-extras` fails: name the extras.
 
 ```bash
-# Running the server locally (no worker code)
-uv sync --extra server
-
-# Running a worker for the v3_0 edition
-uv sync --extra executor --extra v3_0
-
-# Everything: worker + tests + lint/type tooling (what CI runs)
-uv sync --extra executor --extra v3_0 --group test --group dev
+uv sync --extra server --extra executor --extra v3_0 --all-groups   # everything, for v3_0 (what CI runs)
+uv sync --extra server                                              # the server alone
+uv sync --extra executor --extra v3_0                               # a v3_0 worker
 ```
 
-As a reminder, `--extra` is for controlling what parts of the repository you are going to be running and is intended for users. `--group` is for controlling development tools and is intended for developers. In a package, `--extra` are installable by end users while `--group` is not. The difference between them is more theoretical than practical. 
+`uv run` uses whatever the last `uv sync` installed; a bare `uv sync` removes the extras.
 
-`uv run <script>` and `uv run pytest` automatically use whatever
-environment the last `uv sync` produced — you don't re-specify extras on
-every command, only when you want to *change* what's installed.
-
-## Mode 1: Docker, with the server and dashboard
-
-This is the normal way to run Sunbeam for anything beyond single-stage
-development — a Postgres/TimescaleDB container, the FastAPI server, and the
-React dashboard, all launched together:
+## Docker, with the server and dashboard
 
 ```bash
 docker compose up --build
 ```
 
-This starts three services (`docker-compose.yaml`):
+starts three services (`docker-compose.yaml`):
 
-- **`db`** — `timescale/timescaledb`, exposed on `localhost:5432`.
-- **`server`** — the FastAPI app (`server/Dockerfile`, `--extra server`),
-  exposed on `localhost:8000`. On startup it runs Alembic migrations (see
-  [`ALEMBIC.md`](ALEMBIC.md)), syncs `vehicles.toml`/`events.toml` into the
-  database, and **builds one `sunbeam-worker:<edition>` Docker image per
-  pipeline edition** found in `stage_registry.toml` (this is why the first
-  `docker compose up` takes noticeably longer than subsequent ones — it's
-  building N worker images, not just the server).
-- **`dashboard`** — a Vite dev server (`dashboard/`), exposed on
-  `localhost:5173`, talking to the server at `VITE_API_BASE_URL`
-  (`http://localhost:8000` by default).
+- **`db`**: TimescaleDB on `localhost:5432`.
+- **`server`**: the FastAPI app on `localhost:8000`. On startup it migrates the database ([`ALEMBIC.md`](ALEMBIC.md)),
+  syncs each event's signals, and builds a `sunbeam-worker:<edition>` image for each edition in `stage_registry.toml`
+  (which is why the first start is slow).
+- **`dashboard`**: a Vite dev server on `localhost:5173`. It calls the API at `/api`, which the dev server proxies
+  to the server (`SUNBEAM_API_PROXY_TARGET`), so it works from other machines on the Tailnet too.
 
-Once it's up:
+On the dashboard:
 
-1. Open `http://localhost:5173` — the dashboard lists events and lets you
-   launch a worker for one (`POST /workers/launch`; see
-   [`API.md`](API.md#post-workerslaunch)).
-2. The server launches a `sunbeam-worker:<edition>` container for that
-   event, mounted onto the same `sunbeam-net` Docker network as the server
-   and database (`config.toml`'s `[worker]` block points `sunbeamdb` at
-   `db` and `sunbeam-server` at `server` — the in-network hostnames, not
-   `localhost`).
-3. The worker registers no run ID itself here — the server already created
-   its `WorkerRun` row and passes the ID via the `SUNBEAM_WORKER_RUN_ID`
-   environment variable when it starts the container (see
-   `server/services/worker_service.py`'s `launch_worker`).
-4. The dashboard polls `/workers` for status, `/workers/{id}/metrics` for
-   live timing (and a replay's progress — see
-   [Realtime vs replay runs](#realtime-vs-replay-runs)),
-   `/workers/{id}/logs` (or the `/logs/stream` SSE endpoint) for output, and
-   can request a stop via `POST /workers/{id}/stop`.
-5. A `WatchdogService` runs inside the server process, sweeping every few
-   seconds to reconcile `WorkerRun` status against actual container state —
-   a crashed or unresponsive container gets marked `lost`/`failed`
-   automatically even if it never calls back.
-
-### Debug Data Viewer
-
-`http://localhost:8000/debug/viewer` is a minimal, throwaway page for
-watching the SSE telemetry stream (`GET /events/{event}/data/stream`) work
-live — pick an event and signal, hit Connect, and watch samples arrive as a
-worker writes them. It exists as a **worked example of the streaming
-client protocol** (see the comment block at the top of
-`server/static/stream_viewer.html`) for whoever builds the real dashboard
-widget consuming that stream; delete `server/routes/debug.py` and
-`server/static/` once that's built.
+1. **Add event…** creates an event: its dates (UTC; no end means it runs until stopped), vehicle, pipeline edition, and the
+   edition's stages to run (pick from the server's, or add any by name for a git ref). Click an event's row to edit or delete it (not while a worker is running it). The
+   Status column shows how far it has been processed (not run, running, partly, or to its end), and how many samples it has. The **Vehicles** tab beside it adds and
+   edits the cars events belong to; a fresh database starts with Brightside.
+2. **Launch worker…** picks the InfluxDB connection (see [Connections](#connections)), where the code comes from
+   (the server's copy, or a [git ref](#building-workers-from-git)), and whether to **reprocess**: start from the
+   event's beginning, replacing its samples, instead of resuming from where its last run stopped.
+3. The server tests the connection over the event's window first, and refuses the launch if it can't reach InfluxDB,
+   find the bucket, or see any data. It also refuses while the event already has a worker. Then it starts the
+   container on the `sunbeam-net` network with everything it needs in its environment: the run ID, the event, the
+   InfluxDB connection, and the database and server URLs.
+4. The worker drawer shows status, health (what its stages report as wrong right now, such as signals without
+   data), timing, progress (catching up or live), and its log, with the container's raw output a toggle away, and
+   can stop the worker.
+5. The server's watchdog checks runs against their containers every few seconds, so a crashed or silent worker is
+   marked `lost` or `failed` even if it never reports back (and a silent one's container is killed). Nothing
+   relaunches it: find out why, then launch the event again, and it resumes. A week after a run ends its container
+   is removed, with the end of its logs kept on the run.
 
 ### Rebuilding
 
-`docker compose up --build` rebuilds all three images. If you've only
-changed pipeline/stage code, `docker compose up --build server` alone is
-enough to pick it up in the next-launched worker container (worker images
-are built lazily by the server on its own startup, from the same source
-tree the server container was built from).
+`docker compose up --build server` picks up pipeline and stage changes: the server rebuilds the worker images from
+its own copy of the code when it starts. To run code the server wasn't built with, launch from a git ref. The
+dashboard bakes its code in too: `docker compose up --build -d dashboard`.
 
-## Mode 2: the CLI (`sunbeam.py`)
+Builds work offline once Docker's cache has their layers: `apt-get` and `uv sync` only rerun when
+`pipeline/Dockerfile`, `pyproject.toml` or `uv.lock` change.
 
-Running `sunbeam.py` directly runs one worker process **without Docker** —
-useful for local pipeline development, debugging a single event, or running
-against a server that's already up (Docker or otherwise). Sync the right
-extras first (see above), then:
+### Building workers from git
+
+Choosing **Git ref** at launch builds the worker from a branch, tag, or full commit SHA of
+`https://github.com/UBC-Solar/sunbeam`. The server resolves the ref to a commit, then builds
+`pipeline/Dockerfile.git` (which fetches that commit) on top of the edition's local image, so `uv sync` only installs
+what the commit's lock changes. The image is `sunbeam-worker:<edition>-<sha12>`; the run shows **Building image**
+until it's done (the watchdog allows 20 minutes), and later launches of the same commit reuse it.
+
+The usual reason is trying out a new stage: add it to the event by name (**Add stage** in its dialog), then launch
+from the branch that has it. The dashboard marks stages the server's copy lacks, and such an event can only be
+launched from a git ref. A worker whose code lacks a stage fails before touching the event, and the run's failure
+names the stage.
+
+- Short SHAs can't be resolved remotely: give all 40 characters.
+- The worker runs the event's edition, which the commit must also have.
+- The server host needs to reach GitHub.
+
+## The CLI (`sunbeam.py`)
+
+Runs one worker without Docker: for developing stages, debugging an event, or running against a server that's
+already up.
 
 ```bash
 uv run sunbeam.py --event_name realtime
 ```
-
-### Arguments
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--event_name` | `$SUNBEAM_EVENT_NAME` or `"realtime"` | Which event (from `events.toml`) to run. |
-| `--serverless` | off | Run with no server at all — see below. |
-| `--reprocess` | `$SUNBEAM_REPROCESS` or `false` | Delete the event's existing `aligned_sample` rows before writing. Replays always do this regardless (see below), so this only matters for realtime runs, which otherwise append to whatever an earlier run wrote. |
-| `--configuration` | `$SUNBEAM_CONFIGURATION_PROFILE` | `debug` or `production` — which `context.toml` block to load. Defaults to whatever `context.toml`'s `[main].default_config` says. |
+| `--event_name` | `$SUNBEAM_EVENT_NAME` or `realtime` | The event to run, as named in the dashboard. |
+| `--serverless` | off | Run without a server (see below). |
+| `--reprocess` | `$SUNBEAM_REPROCESS` or off | Start from the event's beginning, replacing its samples as the run goes, instead of resuming from its checkpoint. |
+| `--influx-url`, `--influx-org`, `--influx-bucket`, `--influx-token` | `$SUNBEAM_INFLUX_*` | The InfluxDB to read. Required. |
+| `--database-url` | `$SUNBEAM_DATABASE_URL` | The Postgres to write to; defaults to the compose database on `localhost:5432`. |
+| `--server-url` | `$SUNBEAM_SERVER_URL` | The server to register with; defaults to `http://localhost:8000`. |
 
-Every flag also has an environment-variable fallback, because that's how
-the Docker worker container is actually configured (see
-`server/services/worker_service.py`'s `launch_worker`, which sets
-`SUNBEAM_EVENT_NAME`, `SUNBEAM_PIPELINE_EDITION`, etc. as container env
-vars rather than CLI args).
+Every flag falls back to an environment variable because that's how the server configures a worker container.
 
-### Realtime vs Replay worker runs
+### How a run goes
 
-`Executor.from_event` picks one of two modes from the event's entry in
-`events.toml`:
+Every run is the same: from where the event's last run stopped (or its start) towards its end.
 
-- **Realtime** — events with no `ends_at` (like `realtime`), or one still in
-  the future. Ingress polls InfluxDB for the latest values on a schedule (one
-  `Ingress` stage and thread per signal frequency), and every pipeline runs
-  in step with the wall clock until the worker is stopped.
-- **Replay** — events whose `ends_at` has passed (like `FSGP_2024_Day_1`).
-  The worker fetches every needed signal over the whole event window from
-  InfluxDB up front (`Offline_Ingress`, shown as one spinner per signal),
-  trims the window to the range every signal actually has data for (with a
-  warning if that's noticeably shorter than the event), then runs the
-  compute pipelines over that window as fast as possible, never sleeping.
-  Reaching the end of the window completes the worker successfully. A
-  replay always deletes the event's earlier `aligned_sample` rows first,
-  since it rewrites the whole event, and would otherwise collide with an
-  earlier run's samples on the `(event, signal, ts)` primary key.
+- **Catching up.** Whatever is already in the past is processed as fast as possible, typically a thousand times
+  faster than realtime, reading InfluxDB ten minutes per query. For an event that has ended, that's the whole run.
+- **Live.** Once the worker reaches the wall clock it follows it, a second behind (so telemetry has landed in
+  InfluxDB), reading only what arrived since its last tick. It completes at the event's end; an event with no end
+  runs until stopped.
+- **Checkpoints.** Every ten seconds, and when stopped (from the dashboard, `docker stop`, or Ctrl-C), the worker
+  saves how far it got along with its samples. The next run resumes from there, redoing at most those ten seconds,
+  and writes exactly what an uninterrupted run would have. `--reprocess` starts over instead; that's needed after
+  changing the event's stages, since a checkpoint only fits the stages that made it (the worker refuses, and says).
+- **One worker per event.** A second worker for an event that's being written fails at startup, however it was
+  started. After a worker the server launched dies, the event frees up as soon as the watchdog notices (within about five
+  seconds); after one started by hand dies, 30 seconds after it was last heard from.
+- **Outages.** If InfluxDB or Postgres goes away the worker retries (for up to 5 and 10 minutes), falls behind, and
+  catches up, rather than failing or leaving a gap.
 
-Both modes write the same derived signals to `aligned_sample`; a replay
-also writes the raw ingress signals it fetched.
-
-What you see depends on the mode and on whether output is a terminal:
-
-| Run | Terminal shows | Reported to the server |
+| Run | Terminal shows | Reports to the server |
 |---|---|---|
-| Realtime, `--serverless` | A live timing table: per-pipeline/per-stage latency, idle/busy split | Nothing |
-| Realtime, with a server | `timing idle=...` log lines every 5 s | Timing metrics every 5 s |
-| Replay in a terminal | A progress bar: simulated clock vs. the end of the window, speed (× realtime), elapsed, ETA, writer queue | Timing + replay progress every 0.5 s (if there's a server) |
-| Replay without a terminal (e.g. a container) | `replay 42.1% ...` and `timing ...` log lines every 5 s | Timing + replay progress every 0.5 s |
-
-The dashboard's worker drawer shows a replay's progress as its own card
-above the timing charts, and the worker's status message names the phase
-it's in (fetching telemetry, replaying, waiting for database writes).
+| In a terminal | A live timing table, with progress | Metrics and progress every 1 s |
+| In a container | `Catching up: 42.1% ...` or `Live at ...`, and `timing ...` lines every 5 s (logged at METRICS, between DEBUG and INFO; left out for a worker the server launched, whose dashboard shows them) | Metrics and progress every 1 s |
 
 ### The three ways a CLI worker can run
 
-`orchestration/bootstrap.py`'s `build_control` picks one of three
-`WorkerControl` implementations based on how the process was invoked:
+`orchestration/bootstrap.py`'s `build_control` picks one:
 
-**1. Serverless** — `--serverless`, or launched with
-`SUNBEAM_SERVERLESS=true`. No server contact at all: no registration, no
-heartbeats, no permission polling, no completion reporting. This is
-`ServerlessWorkerControl` — `should_stop()` always returns `False` (it can
-still be told to stop locally via `request_stop()`, e.g. by
-`Executor.signal_completion()`), every other method is a no-op. Good for
-quick local runs where you don't care about dashboard visibility.
+1. **Serverless** (`--serverless` or `SUNBEAM_SERVERLESS=true`): no contact with a server at all.
+2. **Launched by the server**: `SUNBEAM_WORKER_RUN_ID` is set, so the worker skips registering and reports to the
+   server: heartbeats, stop requests, metrics, completion.
+3. **Registered**: run by hand without `--serverless`. The worker asks the server for a run ID
+   (`POST /workers/register`) and from then on behaves like a launched one, appearing on the dashboard. Having no
+   container, it's supervised by heartbeats alone: one that ignores a stop is marked `lost`. With no server
+   reachable it exits and says to start one or pass `--serverless`; it never falls back silently.
 
-```bash
-uv run sunbeam.py --event_name FSGP_2024_Day_1 --serverless
-```
+### Preflight checks
 
-**2. Server-launched (container)** — how Docker-launched workers run
-(Mode 1 above). `SUNBEAM_WORKER_RUN_ID` is already set in the environment
-(the server put it there), so `build_control` skips registration entirely
-and goes straight to `OrchestratedWorkerControl(OrchestratorClient())` —
-heartbeats, permission polling (a server-side stop request is honored
-within one polling interval), completion/failure reporting, and periodic
-metrics (timing + writer-queue stats) all flow to the server.
+Before building a pipeline, a worker checks that it can reach Postgres, that InfluxDB is reachable with its bucket
+and has data in the event's window (the same check the server runs at launch), and, unless serverless, that the
+server's `/health` answers. A failure is reported to the server if possible, and the worker exits nonzero. Look here
+first when a worker won't start.
 
-**3. Server-registered (external)** — running `sunbeam.py` **by hand**,
-without `--serverless`, while a server is reachable. No
-`SUNBEAM_WORKER_RUN_ID` exists yet, so the worker calls
-`POST /workers/register` itself, the **server issues the run ID** (the
-server always owns `WorkerRun` row creation — see
-[`CONTRACTS.md`](CONTRACTS.md#server)), and the worker proceeds exactly
-like a container worker from that point on: heartbeats, dashboard
-visibility, remote stop, metrics. The one difference is supervision: since
-there's no container to inspect or kill, `WatchdogService` tracks this
-worker (`WorkerKind.EXTERNAL`) via heartbeat timeout and stop-grace alone —
-a stop request that's ignored past the grace period marks it `lost` rather
-than force-killing it (there's nothing to kill).
+## Connections
 
-```bash
-# server already running (Docker or otherwise), reachable at
-# config.toml's [client.sunbeam-server] address
-uv run sunbeam.py --event_name realtime
-```
+Where everything lives comes from the environment (`config/context.py`); there's no config file.
 
-If no server is reachable in this mode, the worker exits immediately with
-a message telling you to either start the server or pass `--serverless` —
-it never silently falls back to serverless.
+- **InfluxDB** connections are managed on the dashboard: add, edit, delete, make default, and **Test** (the server
+  and bucket, or data in a chosen event). Edits apply at the next launch. A fresh database starts with
+  `UBC Influx (CAN_log)` (the default) and `Production (CAN_prod)`.
+- **Postgres** is shared by the server and every worker it launches: `SUNBEAM_DATABASE_URL`. Compose points it at
+  the `db` service; override it in the shell or a `.env` file beside `docker-compose.yaml`.
 
-### Preflight Checks
+| Variable | Read by | Default |
+|---|---|---|
+| `SUNBEAM_DATABASE_URL` | server, alembic, workers | `postgresql+psycopg://telemetry:telemetry@localhost:5432/telemetry` (compose: `@db`) |
+| `SUNBEAM_INFLUX_URL` / `_ORG` / `_BUCKET` / `_TOKEN` | workers | none: set by the server, or by hand for a CLI run |
+| `SUNBEAM_SERVER_URL` | workers | `http://localhost:8000` |
+| `SUNBEAM_WORKER_SERVER_URL` | server | `http://server:8000`: what launched workers get as `SUNBEAM_SERVER_URL` |
+| `SUNBEAM_WORKER_DATABASE_URL` | server | the server's own database URL, for when workers reach it by another name |
+| `SUNBEAM_WORKER_NETWORK` | server | `sunbeam-net`; empty for none |
 
-Before doing anything else, both `Sunbeam.run()` (CLI) and worker container
-startup run `pipeline/preflight.py`'s checks: can it reach the Sunbeam
-Postgres database, can it reach InfluxDB (skipped gracefully if
-`influxdb-client` isn't installed in this edition's image — see the
-dependency-group discussion above), and — for orchestrated modes only —
-can it reach the server's `/health` endpoint. A failed preflight reports
-failure to the server (if reachable) and exits with a nonzero status before
-ever building a pipeline; look here first if a worker won't start.
-
-## Configuration Profiles (`debug` vs `production`)
-
-`config/context.toml` has three top-level blocks — `[client]`, `[worker]`,
-`[server]` — one per `ServiceType`, each with a `debug` and `production`
-sub-block. Which `ServiceType` loads depends on how the process starts
-(`sunbeam.py` picks `Worker` if `SUNBEAM_WORKER_RUN_ID` is set, else
-`Client`; `server/main.py` always loads `Server`); which profile
-(`debug`/`production`) loads is `--configuration`/`SUNBEAM_CONFIGURATION_PROFILE`,
-defaulting to `context.toml`'s `[main].default_config`. This is what lets
-the same `context.toml` describe both a `docker compose` deployment (where
-`worker.sunbeam-server` points at the Docker-network hostname `server`) and
-a bare CLI run against `localhost`, without code changes.
-
-Each `telemetrydb` block also has `debug` and `debug_time`. With
-`debug = true`, **realtime** runs read InfluxDB through a fake clock that
-starts at `debug_time` and then advances in real time, so a recorded
-session can be played back through the live path as if it were happening
-now. It has no effect on replays, which always read their event's own
-window.
+Everything is reachable only inside the team's Tailnet, which is why there's no authentication and tokens are stored
+and shown in plain text.

@@ -1,10 +1,6 @@
 [v3_0]
 name = "Brightside 2024"
 
-[v3_0.Offline_Ingress]
-module = "stage.v3_0.offline_ingress"
-class = "OfflineIngress"
-
 [v3_0.Ingress]
 module = "stage.v3_0.ingress"
 class = "Ingress"
@@ -12,10 +8,6 @@ class = "Ingress"
 [v3_0.Efficiency]
 module = "stage.v3_0.efficiency"
 class = "Efficiency"
-
-[v3_0.MotorSpeed]
-module = "stage.v3_0.motor_speed"
-class = "MotorSpeed"
 
 [v3_0.Array]
 module = "stage.v3_0.array"
@@ -44,3 +36,12 @@ class = "EnergyFromIntegratedPower"
 [v3_0.LatitudeLongitude]
 module = "stage.v3_0.latitude_longitude"
 class = "LatitudeLongitude"
+
+[v4_0]
+name = "Cascadia 2026"
+
+[v4_0.Ingress]
+from = "v3_0"
+
+[v4_0.PackPower]
+from = "v3_0"

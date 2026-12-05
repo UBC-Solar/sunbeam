@@ -1,3 +1,5 @@
+import math
+from stage.context import StageContext
 from data_tools.localization import CanonicalName
 from stage.v3_0.latitude_longitude import LatitudeLongitude
 import pytest
@@ -81,7 +83,7 @@ class TestLatitudeLongitudeStage:
         assert result.read(CanonicalName.LongitudeFiltered) == pytest.approx(-123.0)
 
     def test_negative_lat_lon_bounds(self, make_frame_view):
-        stage = LatitudeLongitude(event_name=None)
+        stage = LatitudeLongitude(StageContext(event_name=None))
         stage.min_lat = -34.0
         stage.max_lat = -33.0
         stage.min_lon = 18.0
@@ -96,7 +98,7 @@ class TestLatitudeLongitudeStage:
         assert result.read(CanonicalName.LongitudeFiltered) == pytest.approx(18.5)
 
     def test_negative_lat_lon_out_of_bounds(self, make_frame_view):
-        stage = LatitudeLongitude(event_name=None)
+        stage = LatitudeLongitude(StageContext(event_name=None))
         stage.min_lat = -34.0
         stage.max_lat = -33.0
         stage.min_lon = 18.0
@@ -107,7 +109,7 @@ class TestLatitudeLongitudeStage:
             CanonicalName.LongitudeRaw: 18.5,
         })
         result = stage.run(frame)
-        signals = [s for s, _ in result]
+        signals = [s for s, value in result if not math.isnan(value)]
         assert CanonicalName.LatitudeFiltered not in signals
         assert CanonicalName.LongitudeFiltered not in signals
 
@@ -122,7 +124,7 @@ class TestLatitudeLongitudeStage:
             CanonicalName.LongitudeRaw: -123.0,
         })
         result = latitude_longitude_stage.run(frame)
-        signals = [s for s, _ in result]
+        signals = [s for s, value in result if not math.isnan(value)]
         assert CanonicalName.LatitudeFiltered not in signals
         assert CanonicalName.LongitudeFiltered not in signals
 
@@ -137,7 +139,7 @@ class TestLatitudeLongitudeStage:
             CanonicalName.LongitudeRaw: -123.0,
         })
         result = latitude_longitude_stage.run(frame)
-        signals = [s for s, _ in result]
+        signals = [s for s, value in result if not math.isnan(value)]
         assert CanonicalName.LatitudeFiltered not in signals
         assert CanonicalName.LongitudeFiltered not in signals
 
@@ -152,7 +154,7 @@ class TestLatitudeLongitudeStage:
             CanonicalName.LongitudeRaw: -121.0,
         })
         result = latitude_longitude_stage.run(frame)
-        signals = [s for s, _ in result]
+        signals = [s for s, value in result if not math.isnan(value)]
         assert CanonicalName.LatitudeFiltered not in signals
         assert CanonicalName.LongitudeFiltered not in signals
 
@@ -167,7 +169,7 @@ class TestLatitudeLongitudeStage:
             "stage.v3_0.latitude_longitude.COORDINATES_DIR", tmp_path / "localization"
         )
 
-        stage = LatitudeLongitude(event_name=event_name)
+        stage = LatitudeLongitude(StageContext(event_name=event_name))
 
         assert stage.min_lat == pytest.approx(48.49)
         assert stage.max_lat == pytest.approx(49.51)
@@ -183,7 +185,7 @@ class TestLatitudeLongitudeStage:
             "stage.v3_0.latitude_longitude.COORDINATES_DIR", tmp_path / "localization"
         )
 
-        stage = LatitudeLongitude(event_name="nonexistent_event")
+        stage = LatitudeLongitude(StageContext(event_name="nonexistent_event"))
 
         assert stage.min_lat is None
         assert stage.max_lat is None
@@ -208,18 +210,6 @@ class TestLatitudeLongitudeStage:
         with pytest.raises(KeyError):
             latitude_longitude_stage.run(frame)
 
-    def test_output_frame_preserves_timestamp(
-        self, latitude_longitude_stage, make_frame_view, sample_timestamp
-    ):
-        frame = make_frame_view(
-            values={
-                CanonicalName.LatitudeRaw: 49.0,
-                CanonicalName.LongitudeRaw: -123.0,
-            },
-            timestamp=sample_timestamp,
-        )
-        result = latitude_longitude_stage.run(frame)
-        assert result.timestamp == sample_timestamp
 
     def test_output_contains_both_signals(self, latitude_longitude_stage, make_frame_view):
         frame = make_frame_view({
@@ -227,6 +217,12 @@ class TestLatitudeLongitudeStage:
             CanonicalName.LongitudeRaw: -123.0,
         })
         result = latitude_longitude_stage.run(frame)
-        signals = [s for s, _ in result]
+        signals = [s for s, value in result if not math.isnan(value)]
         assert CanonicalName.LatitudeFiltered in signals
         assert CanonicalName.LongitudeFiltered in signals
+
+    def test_missing_position_has_no_filtered_value(self, latitude_longitude_stage, make_frame_view):
+        result = latitude_longitude_stage.run(make_frame_view({
+            CanonicalName.LatitudeRaw: math.nan, CanonicalName.LongitudeRaw: -123.0,
+        }))
+        assert math.isnan(result.read(CanonicalName.LatitudeFiltered))

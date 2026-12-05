@@ -1,216 +1,321 @@
-from datetime import date, datetime
-from typing import Protocol
+import logging
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 
-import networkx as nx  # type: ignore
-from data_tools.localization import (  # type: ignore
-    CanonicalName,
-    InfluxDBLanguageLocalization,
-)
+import networkx as nx
+from data_tools.localization import CanonicalName, InfluxDBLanguageLocalization  # type: ignore
 
 from config.context import Context
-from db.telemetrydb.protocols import IngressObserver, TimeProvider
-from pipeline.pipeline import Pipeline
-from stage.stage import Stage
+from config.events import EventConfig
+from db.telemetrydb.reader import InfluxWindowQuery, TelemetryField, TelemetryReader
+from pipeline.pipeline import Pipeline, StageLedger
+from stage.context import StageContext
+from stage.stage import Source, Stage
 from stage.stage_library import StageLibrary
+from stage.trigger import Every, Once, OnUpdate
 
 
-def build_node_graph(nodes: list[Stage]) -> nx.DiGraph:
-    producer_of: dict[str, str] = {}
-    for node in nodes:
-        for out in node.outputs:
-            if out in producer_of:
-                raise ValueError(f"Signal {out!r} is produced by multiple nodes.")
-            producer_of[out] = node.stage_name
-
-    g = nx.DiGraph()
-
-    for node in nodes:
-        # Stage names are the graph's node keys, so a duplicate would silently replace the earlier stage
-        if node.stage_name in g:
-            raise ValueError(f"Stage name {node.stage_name!r} is used by multiple nodes.")
-        g.add_node(node.stage_name, node=node)
-
-    for node in nodes:
-        for inp in node.inputs:
-            src = producer_of.get(inp)
-            if src is not None:
-                g.add_edge(src, node.stage_name, signal=inp)
-
-    if not nx.is_directed_acyclic_graph(g):
-        raise ValueError("Node graph is not a DAG")
-
-    return g
+logger = logging.getLogger("sunbeam.worker")
 
 
-def cross_rate_edges(g: nx.DiGraph) -> list[tuple[str, str, str, float, float]]:
-    out = []
-    for u, v, attrs in g.edges(data=True):
-        ru = g.nodes[u]["node"].frequency
-        rv = g.nodes[v]["node"].frequency
-        if ru != rv:
-            out.append((u, v, attrs["signal"], ru, rv))
-    return out
-
-
-def remove_cross_rate_edges(g: nx.DiGraph) -> nx.DiGraph:
+class StageGraph:
     """
-    Return a copy of g with all cross-rate edges removed.
+    A run's stages, by name, with an edge from each signal's producer to each stage that reads it. Sources
+    (ingress) come first in its order, then producers before the stages that read them, then by name: the same
+    every run.
+
+    :raises ValueError: Two stages produce one signal or share a name, the stages depend on each other in a loop,
+        or a triggered stage's trigger doesn't fit its inputs
     """
-    h = g.copy()
-    for u, v, _, ru, rv in cross_rate_edges(g):
-        h.remove_edge(u, v)
-    return h
 
+    def __init__(self, stages: list[Stage]):
+        producer_of: dict[CanonicalName, str] = {}
+        for stage in stages:
+            for signal in stage.outputs:
+                if signal in producer_of:
+                    raise ValueError(f"Signal {signal!r} is produced by multiple nodes.")
+                producer_of[signal] = stage.stage_name
 
-def same_rate_components(g: nx.DiGraph) -> list[tuple[nx.DiGraph, float]]:
-    """
-    Partition the graph into same-rate subgraphs with no cross-rate edges.
+        self._g = nx.DiGraph()
+        self.stages: dict[str, Stage] = {}
+        for stage in stages:
 
-    Steps:
-      1. Remove all cross-rate edges.
-      2. Find weakly connected components in the remaining graph.
-      3. Return each component as its own DiGraph.
-    """
-    h = remove_cross_rate_edges(g)
+            # Names are the graph's keys, so a duplicate would silently replace the earlier stage
+            if stage.stage_name in self.stages:
+                raise ValueError(f"Stage name {stage.stage_name!r} is used by multiple nodes.")
 
-    components: list[tuple[nx.DiGraph, float]] = []
-    for component_nodes in nx.weakly_connected_components(h):
-        sg = h.subgraph(component_nodes).copy()
+            self.stages[stage.stage_name] = stage
+            self._g.add_node(stage.stage_name)
 
-        # Sanity check: every node in this component should have the same rate
-        rates = {sg.nodes[n]["node"].frequency for n in sg.nodes}
-        if len(rates) != 1:
-            raise RuntimeError(f"Expected one rate per component, got {rates}")
-        else:
-            rate = next(iter(rates))
+        for stage in stages:
+            for signal in stage.inputs:
+                producer = producer_of.get(signal)
+                if producer is None:
+                    continue
 
-        components.append((sg, rate))
+                if self._g.has_edge(producer, stage.stage_name):
+                    self._g.edges[producer, stage.stage_name]["signals"].add(signal)
 
-    return components
+                else:
+                    self._g.add_edge(producer, stage.stage_name, signals={signal})
 
+        if not nx.is_directed_acyclic_graph(self._g):
+            raise ValueError("Node graph is not a DAG")
 
-def topo_order_for_subgraph(sg: nx.DiGraph) -> list[str]:
-    return list(nx.topological_sort(sg))
-
-
-def describe_subgraphs(g: nx.DiGraph) -> list[dict]:
-    """
-    Return a structured description of each same-rate subgraph.
-    """
-    result = []
-
-    for i, (sg, _) in enumerate(same_rate_components(g)):
-        rates = {sg.nodes[n]["node"].frequency for n in sg.nodes}
-        rate = next(iter(rates))
-
-        result.append(
-            {
-                "subgraph_index": i,
-                "rate_hz": rate,
-                "nodes": list(sg.nodes),
-                "topo_order": topo_order_for_subgraph(sg),
-                "edges": list(sg.edges(data=True)),
-            }
-        )
-
-    return result
-
-
-def collect_signals_for_ingress(nodes: list[Stage]) -> list[CanonicalName]:
-    unprovided_inputs: set[CanonicalName] = set()
-
-    # Get every node input
-    for node in nodes:
-        unprovided_inputs.update(node.inputs)
-
-    # Get every node output
-    for node in nodes:
-        for output_signal in node.outputs:
-            unprovided_inputs.discard(output_signal)
-
-    # Anything left must not be produced by any node: we assume it must be
-    # required to be found by the ingress stage.
-    return list(unprovided_inputs)
-
-
-def bin_signals_by_frequency(signals: list[CanonicalName], event_date: date) -> dict[float, list[CanonicalName]]:
-    signal_bins: dict[float, list[CanonicalName]] = {}
-    for signal in signals:
-        _, _, _, frequency = InfluxDBLanguageLocalization.localize(signal, event_date)
-        signal_bins.setdefault(frequency, []).append(signal)
-
-    return signal_bins
-
-
-def build_pipeline_from_nodes(nodes: list[Stage]) -> list[Pipeline]:
-    graph = build_node_graph(nodes)
-    subgraphs = same_rate_components(graph)
-
-    return [Pipeline(subgraph, frequency) for (subgraph, frequency) in subgraphs]
-
-
-def _telemetry_db_kwargs() -> dict[str, str]:
-    telemetry_db = Context().telemetry_db
-    return {
-        "bucket": telemetry_db.bucket,
-        "organization": telemetry_db.organization,
-        "url": telemetry_db.database_url,
-        "token": telemetry_db.token,
-    }
-
-
-class IngressFactory(Protocol):
-    """ Builds the ingress stages that provide the signals no other stage produces. """
-    def make_ingress(self, signals: list[CanonicalName]) -> list[Stage]: ...
-
-
-class RealtimeIngressFactory:
-    """ One polling ``Ingress`` stage per signal frequency, each reading the latest values as of ``time_provider``. """
-    def __init__(self, stage_library: StageLibrary, event_date: date, time_provider: TimeProvider):
-        self._ingress_stage = stage_library.get_stage_by_name("Ingress")
-        self._event_date = event_date
-        self._time_provider = time_provider
-
-    def make_ingress(self, signals: list[CanonicalName]) -> list[Stage]:
-        return [
-            self._ingress_stage(
-                frequency=frequency,
-                output_signals=binned_signals,
-                time_provider=self._time_provider,
-                **_telemetry_db_kwargs(),
+        self._order = {
+            name: index for index, name in enumerate(
+                nx.lexicographical_topological_sort(
+                    self._g, key=lambda name: (not self.is_source(name), name),
+                )
             )
-            for frequency, binned_signals in bin_signals_by_frequency(signals, self._event_date).items()
+        }
+
+        # The triggered stages (neither Every nor a Once with no inputs), and the inputs whose updates run each
+        self.watched = {
+            name: self._watched_signals(stage) for name, stage in self.stages.items()
+            if not isinstance(stage.trigger, Every) and not (isinstance(stage.trigger, Once) and not stage.inputs)
+        }
+
+    @property
+    def external_inputs(self) -> list[CanonicalName]:
+        """ Every input no stage produces, which ingress must fetch. """
+        inputs = {signal for stage in self.stages.values() for signal in stage.inputs}
+        outputs = {signal for stage in self.stages.values() for signal in stage.outputs}
+        return sorted(inputs - outputs)
+
+    def is_source(self, name: str) -> bool:
+        return isinstance(self.stages[name], Source)
+
+    def in_order(self, names: Iterable[str]) -> list[Stage]:
+        return [self.stages[name] for name in sorted(names, key=self._order.__getitem__)]
+
+    def first(self, names: Iterable[str]) -> int:
+        """ Where the earliest of ``names`` comes in the order. """
+        return min(self._order[name] for name in names)
+
+    def same_rate_groups(self, names: list[str]) -> list[tuple[list[str], Every]]:
+        """
+        Partition the scheduled stages ``names`` into groups of one rate: the connected components once every
+        edge between stages of different rates is dropped.
+        """
+        same_rate = nx.Graph()
+        same_rate.add_nodes_from(names)
+        same_rate.add_edges_from(
+            (u, v) for u, v in self._g.subgraph(names).edges if self.stages[u].trigger == self.stages[v].trigger
+        )
+        groups = []
+        for component in nx.connected_components(same_rate):
+            trigger = self.stages[next(iter(component))].trigger
+            assert isinstance(trigger, Every)
+            groups.append((sorted(component), trigger))
+        return groups
+
+    def triggered_by(self, members: list[str]) -> set[str]:
+        """ The triggered stages that ``members``' outputs can set off, directly or through other triggered stages. """
+        triggered: set[str] = set()
+        frontier = list(members)
+        while frontier:
+            producer = frontier.pop()
+            for consumer in self._g.successors(producer):
+                if (consumer in self.watched and consumer not in triggered
+                        and self._g.edges[producer, consumer]["signals"] & self.watched[consumer]):
+                    triggered.add(consumer)
+                    frontier.append(consumer)
+        return triggered
+
+    @staticmethod
+    def _watched_signals(stage: Stage) -> frozenset:
+        if isinstance(stage.trigger, OnUpdate) and stage.trigger.signals:
+            unknown = [str(signal) for signal in stage.trigger.signals if signal not in stage.inputs]
+            if unknown:
+                raise ValueError(f"Stage {stage.stage_name!r} is triggered by {unknown}, which aren't among its inputs.")
+            return frozenset(stage.trigger.signals)
+        if not stage.inputs:
+            raise ValueError(f"Stage {stage.stage_name!r} is triggered by its inputs, but has none.")
+        return frozenset(stage.inputs)
+
+
+@dataclass
+class PipelinePlan:
+    """ Everything a run executes. """
+    # Scheduled pipelines, in the order those due at the same instant run: ingress first, then producers before
+    # the stages that read them
+    pipelines: list[Pipeline]
+
+    # Once stages with no inputs, which run a single time before anything is scheduled; None if there are none
+    startup: Pipeline | None = None
+
+    ledger: StageLedger = field(default_factory=StageLedger)
+
+    # How far behind the wall clock a live run must stay for the ingress to see its data (see Ingress.live_delay_s)
+    live_delay_s: float = 0.0
+
+    @property
+    def stages(self) -> list[Stage]:
+        """ Every stage, once each. """
+        seen: dict[str, Stage] = {}
+        for pipeline in ([self.startup] if self.startup else []) + self.pipelines:
+            for stage in pipeline.stages:
+                seen.setdefault(stage.stage_name, stage)
+        return list(seen.values())
+
+    @classmethod
+    def for_event(
+            cls,
+            event: EventConfig,
+            *,
+            read_from: datetime,
+            is_live: Callable[[], bool] = lambda: False,
+            should_stop: Callable[[], bool] = lambda: False,
+            query=None,
+            now: Callable[[], datetime] | None = None,
+    ) -> "PipelinePlan":
+        """
+        The plan for an event: its stages (``event.stages``, from its edition's stage library), each with its own
+        StageContext, and the ingress stages that fetch from InfluxDB the telemetry they read and nothing else
+        produces, grouped into pipelines (see from_stages).
+
+        :param event: The event's configuration (its database row); its name, dates, edition and stages are used
+        :param read_from: Where the run starts reading telemetry: the event's start, or where a resumed run left off
+        :param is_live: Whether the run has caught up with the wall clock, for StageContext.live
+        :param should_stop: Whether the run has been asked to stop, so ingress waiting on telemetry can give up early
+        :param query: Replaces the InfluxDB query (see db.telemetrydb.reader.WindowQuery), for tests
+        :param now: Replaces the wall clock the ingress reader waits on, for tests
+        :raises ValueError: A stage isn't in the edition, or the stages don't make a valid plan
+        """
+        library = StageLibrary(event.pipeline_edition)
+        context = StageContext(
+            event_name=event.name, event_start=event.starts_at, event_end=event.ends_at, is_live=is_live,
+        )
+        stages = [stage(context.copy()) for stage in library.get_stages_by_names(event.stages)]
+        logger.info("Loaded %d stages for event %r: %s", len(stages), event.name, event.stages)
+
+        factory = InfluxIngressFactory(library, context, start=read_from, should_stop=should_stop, query=query, now=now)
+        ingress = factory.make_ingress(StageGraph(stages).external_inputs)
+        plan = cls.from_stages([*ingress, *stages])
+        plan.live_delay_s = factory.live_delay_s
+        return plan
+
+    @classmethod
+    def from_stages(cls, stages: list[Stage]) -> "PipelinePlan":
+        """
+        Group the stages into pipelines. Scheduled (``Every``) stages of one rate that depend on each other share a
+        pipeline, sources (ingress) and the rest separately; each is named by its rate ("10 Hz", then "10 Hz #2" for
+        another at that rate, with "Ingress " in front for ingress). A triggered stage joins every pipeline that can
+        set it off. Once stages with no inputs make up the startup pipeline.
+
+        :raises ValueError: The stages don't make a valid graph (see StageGraph), or a triggered stage could never run
+        """
+        graph = StageGraph(stages)
+        scheduled = [name for name, stage in graph.stages.items() if isinstance(stage.trigger, Every)]
+        startup = [
+            name for name, stage in graph.stages.items()
+            if name not in scheduled and name not in graph.watched
         ]
 
+        groups = [
+            (is_source, trigger, members)
+            for is_source in (True, False)
+            for members, trigger in graph.same_rate_groups([n for n in scheduled if graph.is_source(n) == is_source])
+        ]
+        # Ingress first, then fastest first, then by stage names, so a run always names its pipelines the same way
+        groups.sort(key=lambda group: (not group[0], -group[1].hz, group[2]))
 
-class OfflineIngressFactory:
-    """ A single ``Offline_Ingress`` stage fetching every signal over the whole event window. """
-    def __init__(self, stage_library: StageLibrary, start: datetime, end: datetime, observer: IngressObserver | None = None):
-        self._ingress_stage = stage_library.get_stage_by_name("Offline_Ingress")
+        ledger = StageLedger()
+        pipelines = []
+        reachable: set[str] = set()
+        seen_per_rate: dict[tuple[bool, float], int] = {}
+        for is_source, trigger, members in groups:
+            triggered = graph.triggered_by(members)
+            reachable |= triggered
+
+            count = seen_per_rate[is_source, trigger.hz] = seen_per_rate.get((is_source, trigger.hz), 0) + 1
+            name = f"{'Ingress ' if is_source else ''}{trigger.hz:g} Hz" + (f" #{count}" if count > 1 else "")
+            pipelines.append(Pipeline(
+                graph.in_order([*members, *triggered]), trigger, name=name,
+                watched={stage: graph.watched[stage] for stage in triggered}, ledger=ledger,
+            ))
+
+        never = sorted(set(graph.watched) - reachable)
+        if never:
+            raise ValueError(
+                f"Stage(s) {never} would never run: nothing on a schedule produces the signals that trigger them."
+            )
+
+        # Those due at the same instant run ingress first, then in dependency order
+        pipelines.sort(key=lambda pipeline: graph.first(pipeline.stage_names))
+        startup_pipeline = Pipeline(graph.in_order(startup), None, name="Startup", ledger=ledger) if startup else None
+        return cls(pipelines, startup_pipeline, ledger)
+
+
+class InfluxIngressFactory:
+    """ Builds the ingress stages that provide the signals no other stage produces: one ``Ingress`` stage per signal frequency, all reading through one TelemetryReader (one query a fetch). """
+
+    def __init__(
+            self,
+            stage_library: StageLibrary,
+            context: StageContext,
+            *,
+            start: datetime,
+            should_stop=lambda: False,
+            query=None,
+            now=None,
+    ):
+        """
+        :param context: The run's context; each stage gets its own copy
+        :param start: Where the run starts reading telemetry from
+        :param query: Replaces the InfluxDB query (see db.telemetrydb.reader.WindowQuery), for tests
+        """
+        self._ingress_stage = stage_library.get_stage_by_name("Ingress")
+        self._context = context
         self._start = start
-        self._end = end
-        self._observer = observer
+        self._should_stop = should_stop
+        self._query = query
+        self._now = now
+        self.live_delay_s: float = getattr(self._ingress_stage, "live_delay_s", 0.0)
 
     def make_ingress(self, signals: list[CanonicalName]) -> list[Stage]:
         if not signals:
             return []
 
-        return [
-            self._ingress_stage(
-                output_signals=signals,
-                event_start_date=self._start,
-                event_end_date=self._end,
-                observer=self._observer,
-                **_telemetry_db_kwargs(),
+        assert self._context.event_start is not None, "ingress needs the event's date to find its signals"
+        event_date = self._context.event_start.date()
+
+        query = self._query
+        if query is None:
+            fields = []
+            for signal in signals:
+                field_name, measurement, _, _ = InfluxDBLanguageLocalization.localize(signal, event_date)
+                fields.append(TelemetryField(signal=signal, field=field_name, measurement=measurement or None))
+
+            telemetry_db = Context().telemetry_db
+            query = InfluxWindowQuery(
+                fields,
+                url=telemetry_db.database_url,
+                organization=telemetry_db.organization,
+                bucket=telemetry_db.bucket,
+                token=telemetry_db.token,
             )
+
+        # One ingress stage per frequency the signals are logged at
+        bins: dict[float, list[CanonicalName]] = {}
+        for signal in signals:
+            _, _, _, frequency = InfluxDBLanguageLocalization.localize(signal, event_date)
+            bins.setdefault(frequency, []).append(signal)
+
+        reader_kwargs = {} if self._now is None else {"now": self._now}
+        reader = TelemetryReader(
+            signals, query,
+            # The slowest signals' first tick looks back a whole period
+            start=self._start - timedelta(seconds=1 / min(bins)),
+            live_delay_s=self.live_delay_s, should_stop=self._should_stop,
+            **reader_kwargs,
+        )
+
+        # Every edition's Ingress takes these (see stage/v3_0/ingress.py), which the Stage base class doesn't
+        make_stage: Callable[..., Stage] = self._ingress_stage
+        return [
+            make_stage(self._context.copy(), output_signals=binned_signals, frequency=frequency, reader=reader)
+            for frequency, binned_signals in sorted(bins.items())
         ]
-
-
-def generate_pipelines(nodes: list[Stage], ingress_factory: IngressFactory) -> tuple[list[Pipeline], list[Pipeline]]:
-    """ Builds the compute pipelines for ``nodes``, and the ingress pipelines that feed them.
-
-    :return tuple[list[Pipeline], list[Pipeline]]: (compute pipelines, ingress pipelines)
-    """
-    ingress_nodes = ingress_factory.make_ingress(collect_signals_for_ingress(nodes))
-
-    return build_pipeline_from_nodes(nodes), build_pipeline_from_nodes(ingress_nodes)

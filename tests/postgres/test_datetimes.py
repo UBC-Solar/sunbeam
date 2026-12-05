@@ -12,8 +12,8 @@ from sqlalchemy.orm import Session
 
 from db.sunbeamdb.models import WorkerRun, WorkerStatus
 from server.services.watchdog_service import WatchdogService
-from server.services.worker_service import WorkerService
 from tests.infrastructure.test_worker_service import FakeDockerClient
+from tests.infrastructure.conftest import make_worker_service
 
 pytestmark = pytest.mark.postgres
 
@@ -39,14 +39,13 @@ class TestAwareDatetimeRoundTrips:
         self, pg_engine, pg_session_factory, pg_seeded_event
     ):
         worker = make_worker(pg_session_factory, pg_seeded_event)
-        service = WorkerService(FakeDockerClient(), worker_network=None)
+        service = make_worker_service(FakeDockerClient())
 
         with pg_session_factory() as db:
             service.heartbeat(
                 db,
                 worker_id=worker.id,
                 status=WorkerStatus.RUNNING,
-                current_stage=None,
                 status_message=None,
                 host=None,
             )
@@ -64,14 +63,14 @@ class TestDataQueryTimezones:
     ):
         from sqlalchemy.orm import Session
 
-        from db.sunbeamdb.models import AlignedSample
+        from db.sunbeamdb.models import Sample
         from server.services.data_service import get_signal, query_samples
 
         base = datetime(2026, 7, 20, 12, 0, 0, tzinfo=timezone.utc)
         with Session(pg_engine) as session:
             for i in range(5):
                 session.add(
-                    AlignedSample(
+                    Sample(
                         event_id=pg_seeded_event.event_id,
                         ts=base + timedelta(seconds=i),
                         signal_id=pg_seeded_event.signal_ids["speed"],
@@ -107,17 +106,19 @@ class TestWatchdogWithAwareClock:
             status=WorkerStatus.REQUESTED,
             created_at=datetime.now(timezone.utc) - timedelta(seconds=120),
         )
+        watchdog = WatchdogService(
+            docker_client=FakeDockerClient(),
+            session_factory=pg_session_factory,
+            startup_grace_s=60.0,
+        )
+        watchdog._sweep()
+
+        # Only once the first is lost: an event has one active run at a time
         fresh = make_worker(
             pg_session_factory,
             pg_seeded_event,
             status=WorkerStatus.REQUESTED,
             created_at=datetime.now(timezone.utc),
-        )
-
-        watchdog = WatchdogService(
-            docker_client=FakeDockerClient(),
-            session_factory=pg_session_factory,
-            startup_grace_s=60.0,
         )
         watchdog._sweep()
 

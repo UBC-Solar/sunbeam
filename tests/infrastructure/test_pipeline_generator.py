@@ -1,121 +1,132 @@
-import networkx as nx
-import pytest
+from datetime import datetime, timezone
 
-from pipeline.pipeline_generator import (
-    build_node_graph,
-    build_pipeline_from_nodes,
-    collect_signals_for_ingress,
-    cross_rate_edges,
-    same_rate_components,
-)
-from stage.stage import Stage
+import pytest
+from data_tools.localization import CanonicalName as C
+
+from pipeline.pipeline_generator import InfluxIngressFactory, PipelinePlan, StageGraph
+from stage.context import StageContext
+from stage.stage import Source, Stage
+from stage.stage_library import StageLibrary
+from stage.trigger import Every, Once, OnUpdate
 from state.frame import Frame
 
+START = datetime(2024, 7, 16, 15, 0, 0, tzinfo=timezone.utc)
 
-def make_stage(name: str, inputs: list[str], outputs: list[str], frequency: float) -> Stage:
-    # __init_subclass__ requires the ClassVars in the class body; build them
-    # dynamically so each call can produce a distinct stage type.
-    attrs = {
-        "stage_name": name,
-        "inputs": inputs,
-        "outputs": outputs,
-        "frequency": frequency,
-        "run": lambda self, input_frame: Frame.from_view(input_frame),
+
+def stage(name, inputs, outputs, trigger=Every(hz=5)):
+    return type(name, (Stage,), {
+        "stage_name": name, "inputs": inputs, "outputs": outputs, "trigger": trigger,
+        "run": lambda self, frame: Frame(frame.timestamp),
+    })()
+
+
+class FakeSource(Source):
+    def run(self, inputs):
+        return Frame(inputs.timestamp)
+
+
+def source(hz, outputs):
+    return FakeSource(name=f"Ingress_{hz:g}Hz", outputs=outputs, trigger=Every(hz=hz))
+
+
+def names(plan):
+    return {pipeline.name: pipeline.stage_names for pipeline in plan.pipelines}
+
+
+def test_graph_rejects_duplicate_producers_duplicate_names_and_cycles():
+    with pytest.raises(ValueError, match="produced by multiple nodes"):
+        StageGraph([stage("A", [], [C.PackPower]), stage("B", [], [C.PackPower])])
+    with pytest.raises(ValueError, match="used by multiple nodes"):
+        StageGraph([stage("A", [], [C.PackPower]), stage("A", [], [C.MotorPower])])
+    with pytest.raises(ValueError, match="not a DAG"):
+        StageGraph([stage("A", [C.MotorPower], [C.PackPower]), stage("B", [C.PackPower], [C.MotorPower])])
+
+
+def test_ingress_is_needed_for_whatever_no_stage_produces():
+    stages = [stage("A", [C.PackVoltage, C.PackCurrent], [C.PackPower]), stage("B", [C.PackPower], [C.MotorPower])]
+    assert StageGraph(stages).external_inputs == [C.PackCurrent, C.PackVoltage]
+
+
+def test_stages_group_by_rate_with_ingress_first_and_producers_before_readers():
+    a = stage("A", [C.PackVoltage], [C.PackPower])
+    b = stage("B", [C.PackPower], [C.MotorPower])
+    fast = stage("Fast", [C.MotorPower], [C.ArrayPower], Every(hz=10))
+    other = stage("Other", [C.PackCurrent], [C.MotorEfficiency])
+
+    plan = PipelinePlan.from_stages([source(1, [C.PackVoltage]), source(5, [C.PackCurrent]), fast, other, b, a])
+
+    assert names(plan) == {
+        "Ingress 1 Hz": ["Ingress_1Hz"],
+        "Ingress 5 Hz": ["Ingress_5Hz"],
+        "5 Hz": ["A", "B"],
+        "10 Hz": ["Fast"],
+        "5 Hz #2": ["Other"],
     }
-    cls = type(name, (Stage,), attrs)
-    return cls()
+    # Run order at a shared instant: ingress, then A/B before the Fast stage that reads B's output
+    order = [pipeline.name for pipeline in plan.pipelines]
+    assert order.index("Ingress 1 Hz") < order.index("5 Hz") < order.index("10 Hz")
+    assert len({id(pipeline.ledger) for pipeline in plan.pipelines}) == 1
 
 
-class TestBuildNodeGraph:
-    def test_edges_connect_producers_to_consumers(self):
-        a = make_stage("A", [], ["x"], 10.0)
-        b = make_stage("B", ["x"], ["y"], 10.0)
-        c = make_stage("C", ["x", "y"], ["z"], 10.0)
+def test_a_triggered_stage_joins_the_pipeline_that_sets_it_off():
+    a = stage("A", [C.PackVoltage], [C.PackPower])
+    on_power = stage("OnPower", [C.PackPower, C.PackCurrent], [C.MotorPower], OnUpdate(C.PackPower))
+    chained = stage("Chained", [C.MotorPower], [C.ArrayPower], OnUpdate())
 
-        graph = build_node_graph([a, b, c])
+    plan = PipelinePlan.from_stages([source(1, [C.PackVoltage]), source(5, [C.PackCurrent]), chained, on_power, a])
 
-        assert set(graph.edges) == {("A", "B"), ("A", "C"), ("B", "C")}
-        assert list(nx.topological_sort(graph)) == ["A", "B", "C"]
-
-    def test_external_inputs_create_no_edges(self):
-        a = make_stage("A", ["from_ingress"], ["x"], 10.0)
-
-        graph = build_node_graph([a])
-
-        assert set(graph.nodes) == {"A"}
-        assert set(graph.edges) == set()
-
-    def test_duplicate_producer_rejected(self):
-        a = make_stage("A", [], ["x"], 10.0)
-        b = make_stage("B", [], ["x"], 10.0)
-
-        with pytest.raises(ValueError, match="produced by multiple nodes"):
-            build_node_graph([a, b])
-
-    def test_cycle_rejected(self):
-        a = make_stage("A", ["y"], ["x"], 10.0)
-        b = make_stage("B", ["x"], ["y"], 10.0)
-
-        with pytest.raises(ValueError, match="not a DAG"):
-            build_node_graph([a, b])
+    # Not the 5 Hz ingress pipeline: PackCurrent is read, but isn't what triggers OnPower
+    assert names(plan) == {
+        "Ingress 1 Hz": ["Ingress_1Hz"],
+        "Ingress 5 Hz": ["Ingress_5Hz"],
+        "5 Hz": ["A", "OnPower", "Chained"],
+    }
 
 
-class TestRatePartitioning:
-    def test_cross_rate_edges_detected(self):
-        a = make_stage("A", [], ["x"], 10.0)
-        b = make_stage("B", ["x"], ["y"], 1.0)
-
-        graph = build_node_graph([a, b])
-        edges = cross_rate_edges(graph)
-
-        assert len(edges) == 1
-        assert edges[0][:3] == ("A", "B", "x")
-
-    def test_same_rate_components_split_by_rate(self):
-        a = make_stage("A", [], ["x"], 10.0)
-        b = make_stage("B", ["x"], ["y"], 10.0)
-        c = make_stage("C", ["y"], ["z"], 1.0)
-
-        graph = build_node_graph([a, b, c])
-        components = same_rate_components(graph)
-
-        by_rate = {rate: sorted(sg.nodes) for sg, rate in components}
-        assert by_rate == {10.0: ["A", "B"], 1.0: ["C"]}
-
-    def test_single_rate_graph_is_one_component(self):
-        a = make_stage("A", [], ["x"], 10.0)
-        b = make_stage("B", ["x"], ["y"], 10.0)
-
-        components = same_rate_components(build_node_graph([a, b]))
-
-        assert len(components) == 1
-        assert components[0][1] == 10.0
+def test_a_stage_triggered_by_telemetry_joins_its_ingress_pipeline():
+    on_raw = stage("OnRaw", [C.PackVoltage], [C.PackPower], OnUpdate())
+    plan = PipelinePlan.from_stages([source(1, [C.PackVoltage]), on_raw])
+    assert names(plan) == {"Ingress 1 Hz": ["Ingress_1Hz", "OnRaw"]}
 
 
-class TestCollectSignalsForIngress:
-    def test_unproduced_inputs_are_ingress_signals(self):
-        a = make_stage("A", ["raw_1", "raw_2"], ["x"], 10.0)
-        b = make_stage("B", ["x", "raw_3"], ["y"], 10.0)
+def test_once_stages_without_inputs_run_at_startup_and_those_with_inputs_are_triggered():
+    constant = stage("Constant", [], [C.PackVoltage], Once())
+    first = stage("First", [C.PackCurrent], [C.PackPower], Once())
 
-        signals = collect_signals_for_ingress([a, b])
+    plan = PipelinePlan.from_stages([source(5, [C.PackCurrent]), constant, first])
 
-        assert sorted(signals) == ["raw_1", "raw_2", "raw_3"]
-
-    def test_fully_internal_graph_needs_no_ingress(self):
-        a = make_stage("A", [], ["x"], 10.0)
-        b = make_stage("B", ["x"], ["y"], 10.0)
-
-        assert collect_signals_for_ingress([a, b]) == []
+    assert plan.startup is not None and plan.startup.stage_names == ["Constant"]
+    assert names(plan) == {"Ingress 5 Hz": ["Ingress_5Hz", "First"]}
+    assert [s.stage_name for s in plan.stages] == ["Constant", "Ingress_5Hz", "First"]
 
 
-class TestBuildPipelineFromNodes:
-    def test_one_pipeline_per_rate_group(self):
-        a = make_stage("A", [], ["x"], 10.0)
-        b = make_stage("B", ["x"], ["y"], 10.0)
-        c = make_stage("C", ["y"], ["z"], 1.0)
+def test_invalid_triggers_are_rejected():
+    with pytest.raises(ValueError, match="aren't among its inputs"):
+        PipelinePlan.from_stages([source(1, [C.PackVoltage]), stage("Bad", [C.PackVoltage], [C.PackPower], OnUpdate(C.PackCurrent))])
+    with pytest.raises(ValueError, match="has none"):
+        PipelinePlan.from_stages([stage("Bad", [], [C.PackPower], OnUpdate())])
+    with pytest.raises(ValueError, match="would never run"):
+        PipelinePlan.from_stages([
+            stage("Constant", [], [C.PackVoltage], Once()),
+            stage("Orphan", [C.PackVoltage], [C.PackPower], OnUpdate()),
+        ])
 
-        pipelines = build_pipeline_from_nodes([a, b, c])
 
-        assert sorted(p.frequency for p in pipelines) == [1.0, 10.0]
-        names = {p.name for p in pipelines}
-        assert names == {"A -> B", "C"}
+def test_influx_factory_makes_one_ingress_stage_per_signal_frequency_sharing_a_reader():
+    library = StageLibrary("v3_0")
+    context = StageContext(event_name="e", event_start=START)
+    factory = InfluxIngressFactory(library, context, start=START, query=lambda start, stop: [])
+
+    stages = [cls() for cls in library.get_stages_by_names(["PackPower"])]
+    plan = PipelinePlan.from_stages([*factory.make_ingress(StageGraph(stages).external_inputs), *stages])
+
+    assert names(plan) == {
+        "Ingress 5 Hz": ["Ingress_5Hz"],
+        "Ingress 1 Hz": ["Ingress_1Hz"],
+        "5 Hz": ["PackPower"],
+    }
+    ingress = [s for s in plan.stages if s.stage_name.startswith("Ingress")]
+    assert {tuple(s.outputs) for s in ingress} == {(C.PackCurrent,), (C.PackVoltage,)}
+    assert len({id(s._reader) for s in ingress}) == 1  # type: ignore[attr-defined]
+    assert all(s.context.event_name == "e" and s.context is not context for s in ingress)
+    assert factory.live_delay_s == 1.0
